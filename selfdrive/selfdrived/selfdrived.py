@@ -27,6 +27,7 @@ from openpilot.system.hardware import HARDWARE
 from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 from openpilot.sunnypilot.rivianpilot.lane_position_controller import LanePositionController
 from openpilot.sunnypilot.rivianpilot.lane_position_controller import memory_params
+from openpilot.sunnypilot.rivianpilot.offset_display import OffsetDisplayMode, offset_display_mode
 from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.cruise_helpers import CruiseHelper
@@ -117,7 +118,7 @@ class SelfdriveD(CruiseHelper):
     self.rivianpilot_feature_logging = self.params.get_bool("RivianPilotFeatureLogging")
     self.lane_correction_alert_enabled = self.params.get_bool("RivianPilotLaneCorrectionAlert")
     self.nudge_timer_display_enabled = self.params.get_bool("RivianPilotNudgeTimerDisplay")
-    self.active_offset_display_enabled = self.params.get_bool("RivianPilotActiveOffsetDisplay")
+    self.active_offset_display_enabled = offset_display_mode(self.params) != OffsetDisplayMode.off
     self.rivianpilot_bsm_ready_alert_shown = False
 
     car_recognized = self.CP.brand != 'mock'
@@ -704,7 +705,7 @@ class SelfdriveD(CruiseHelper):
       self.rivianpilot_feature_logging = self.params.get_bool("RivianPilotFeatureLogging")
       self.lane_correction_alert_enabled = self.params.get_bool("RivianPilotLaneCorrectionAlert")
       self.nudge_timer_display_enabled = self.params.get_bool("RivianPilotNudgeTimerDisplay")
-      self.active_offset_display_enabled = self.params.get_bool("RivianPilotActiveOffsetDisplay")
+      self.active_offset_display_enabled = offset_display_mode(self.params) != OffsetDisplayMode.off
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
       self.personality = self.params.get("LongitudinalPersonality", return_default=True)
 

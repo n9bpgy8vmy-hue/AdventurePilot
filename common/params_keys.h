@@ -304,6 +304,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // Legacy countdown settings retained for rollback; .045 has no nudge expiry.
     {"RivianPilotNudgeHoldSeconds", {PERSISTENT | BACKUP, INT, "10"}},
     {"RivianPilotNudgeTimerDisplay", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"RivianPilotOffsetDisplayMode", {PERSISTENT | BACKUP, INT, "3"}},
+    // Legacy display toggles retained for migration and rollback.
     {"RivianPilotActiveOffsetDisplay", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"RivianPilotAutoOffsetDisplay", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"RivianPilotSpeedBasedOffset", {PERSISTENT | BACKUP, BOOL, "0"}},
