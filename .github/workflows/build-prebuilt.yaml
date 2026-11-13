@@ -153,6 +153,13 @@ jobs:
               system/manager/test/test_rivian_vision_bsm_process.py \
               sunnypilot/modeld_v2/tests/test_camera_offset_helper.py
 
+      - name: Test RivianPilot offline diagnostics
+        run: |
+          cd "${{ github.workspace }}"
+          PYTHONPATH="$PWD" python -m pytest -q -o addopts='' \
+            --confcutdir=tools/rivianpilot/tests tools/rivianpilot/tests
+          bash -n scripts/collect_rivianpilot_logs.sh
+
       - name: Validate RivianPilot Sunnylink settings
         run: |
           cd $BUILD_DIR
