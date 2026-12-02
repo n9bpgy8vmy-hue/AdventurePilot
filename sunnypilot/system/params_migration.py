@@ -47,7 +47,14 @@ def _migrate_car_platform_bundle(_params):
   cloudlog.info(f"params_migration: CarPlatformBundle migrated {old_platform!r} -> {new_platform!r}")
 
 
+def _migrate_rivian_lane_position(params):
+  # Legacy Center is now the model-path default; preserve Left=2 and Right=3.
+  if params.get("RivianPilotLanePositionPreference", return_default=True) == 1:
+    params.put("RivianPilotLanePositionPreference", 0, block=True)
+
+
 def run_migration(_params):
+  _migrate_rivian_lane_position(_params)
   # migrate OnroadScreenOffBrightness
   if _params.get("OnroadScreenOffBrightnessMigrated") != ONROAD_BRIGHTNESS_MIGRATION_VERSION:
     try:

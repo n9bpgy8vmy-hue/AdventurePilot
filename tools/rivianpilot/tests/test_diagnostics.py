@@ -273,8 +273,13 @@ def test_real_cloudlog_shape_and_missing_diagnostics():
   analysis = DriveAnalysis()
   assert "No lane-position diagnostics" in " ".join(analysis.report()["notes"])
   analysis.ingest(1, "logMessage", json.dumps({"msg": {"event": "rivianpilot lane position",
-                  "action": "sample", "published_offset_m": 0.05, "speed_ms": 0}, "ctx": {"secret": "not included"}}))
+                  "action": "sample", "published_offset_m": 0.05, "speed_ms": 0, "nudge_held": True, "nudge_magnitude_inches": 5,
+                  "nudge_suspended": True, "reference": "model_path"}, "ctx": {"secret": "not included"}}))
   assert analysis.report()["lane_position"]["stopped_offset_m"]["mean"] == 0.05
+  assert analysis.lane[0]["nudge_held"] is True
+  assert analysis.lane[0]["nudge_suspended"] is True
+  assert analysis.lane[0]["nudge_magnitude_inches"] == 5
+  assert analysis.lane[0]["reference"] == "model_path"
   assert "secret" not in str(analysis.lane)
 
 

@@ -10,7 +10,7 @@ from openpilot.system.ui.lib.application import gui_app, MouseEvent
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import gui_label
 
-OPTIONS = ((2, "Left"), (0, "Default"), (1, "Center"), (3, "Right"))
+OPTIONS = ((2, "Left"), (0, "Default"), (3, "Right"))
 PARAM = "RivianPilotLanePositionPreference"
 
 
@@ -50,11 +50,11 @@ class LanePositionSelector(Widget):
 
   def _button_rect(self, index=0):
     width = 84 if self.expanded else 144
-    total = 4 * width + 3 * 4 if self.expanded else width
+    total = len(OPTIONS) * width + (len(OPTIONS) - 1) * 4 if self.expanded else width
     return rl.Rectangle(self.rect.x + self.rect.width - total - 28 + index * (width + 4), self.rect.y + 28, width, 44)
 
   def _option_at(self, pos):
-    for i in range(4 if self.expanded else 1):
+    for i in range(len(OPTIONS) if self.expanded else 1):
       if rl.check_collision_point_rec(pos, self._button_rect(i)):
         return i
     return None
@@ -73,7 +73,7 @@ class LanePositionSelector(Widget):
       self.go_live = self.params.get_bool("RivianPilotLanePositionGoLive")
       try:
         value = int(self.params.get(PARAM, return_default=True))
-        self.selected = value if value in (0, 1, 2, 3) else 0
+        self.selected = value if value in (0, 2, 3) else 0
       except (TypeError, ValueError):
         self.selected = 0
       self._last_read = now

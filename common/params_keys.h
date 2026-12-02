@@ -288,6 +288,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RivianPilotCurveOffsetInches", {PERSISTENT | BACKUP, INT, "3"}},
     {"RivianPilotCurveThreshold", {PERSISTENT | BACKUP, INT, "35"}},
     {"RivianPilotLanePositionPreference", {PERSISTENT | BACKUP, INT, "0"}},
+    // Legacy center/speed settings retained for rollback; .045 ignores them.
     {"RivianPilotCenterCorrectionInches", {PERSISTENT | BACKUP, INT, "5"}},
     {"RivianPilotAdaptiveCenterCorrection", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RivianPilotCenterMinimumSpeed", {PERSISTENT | BACKUP, INT, "15"}},
@@ -297,8 +298,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RivianPilotLanePositionBiasInches", {PERSISTENT | BACKUP, INT, "3"}},
     {"RivianPilotLanePositionRelaxed", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RivianPilotNudgeOffset", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"RivianPilotNudgeOffsetInches", {PERSISTENT | BACKUP, INT, "3"}},
+    {"RivianPilotNudgeOffsetInches", {PERSISTENT | BACKUP, INT, "5"}},
+    {"RivianPilotNudgeMaxInches", {PERSISTENT | BACKUP, INT, "10"}},
     {"RivianPilotNudgeTorqueThresholdTenths", {PERSISTENT | BACKUP, INT, "7"}},
+    // Legacy countdown settings retained for rollback; .045 has no nudge expiry.
     {"RivianPilotNudgeHoldSeconds", {PERSISTENT | BACKUP, INT, "10"}},
     {"RivianPilotNudgeTimerDisplay", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"RivianPilotActiveOffsetDisplay", {PERSISTENT | BACKUP, BOOL, "1"}},

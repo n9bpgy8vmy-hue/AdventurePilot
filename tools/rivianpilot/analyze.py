@@ -21,7 +21,10 @@ MAX_DECOMPRESSED_BYTES = 2 * 1024 ** 3
 LANE_FIELDS = ("action", "source", "speed_ms", "published_offset_m", "requested_offset_m",
                "approved_target_offset_m", "curve_avoidance_request_m", "lane_position_request_m",
                "center_correction_m", "center_stability_state", "limiter_reason", "geometry_status",
-               "nudge_remaining_seconds", "controller_saturated", "requested_torque", "applied_torque")
+               "nudge_remaining_seconds", "nudge_direction", "nudge_magnitude_inches", "nudge_held", "nudge_suspended",
+               "reference", "reference_state", "movement_clearance_m", "lane_width_m", "path_y_m", "lane_center_y_m",
+               "vehicle_left_clearance_m", "vehicle_right_clearance_m", "planned_left_clearance_m", "planned_right_clearance_m",
+               "controller_saturated", "requested_torque", "applied_torque")
 
 
 def finite(value):

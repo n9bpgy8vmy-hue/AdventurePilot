@@ -290,3 +290,14 @@ def test_zero_delay_retains_reverse_resume_gates_without_warning(mocker):
   assert mads.rivian_mads_resume_countdown == 0
   for second in range(1, 6):
     assert not mads.events_sp.has(getattr(custom.OnroadEventSP.EventName, f"rivianMadsResumeWarning{second}Sec"))
+
+
+def test_post_turn_requires_model_stream_checks_and_a_received_frame(mocker):
+  mads = make_mads(mocker)
+  mads.post_turn_resume.update = mocker.MagicMock(return_value=(PostTurnAction.none, None))
+  for checks_ok, frame, expected in ((False, 10, False), (True, 0, False), (True, 10, True)):
+    mads.selfdrive.sm.all_checks.return_value = checks_ok
+    mads.selfdrive.sm.recv_frame.__getitem__.return_value = frame
+    mads.update_post_turn_resume(car_state(20))
+    assert mads.post_turn_resume.update.call_args.args[2] is expected
+  mads.selfdrive.sm.all_checks.assert_called_with(['modelV2'])

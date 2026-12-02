@@ -28,7 +28,6 @@ MIN_LANE_WIDTH_M = 2.7
 MAX_LANE_WIDTH_M = 4.8
 MAX_CURVE_LAT_ACCEL = 3.0
 DEFAULT_NUDGE_TORQUE_THRESHOLD = 0.7
-NUDGE_CANCEL_GRACE_SECONDS = 0.5
 PARAM_REFRESH_SECONDS = 1.0
 UPDATE_PERIOD_SECONDS = 0.1
 SAMPLE_LOG_PERIOD_SECONDS = 0.5
@@ -41,21 +40,14 @@ CURVE_RAMP_IN_MPS = 3.0 * INCH_TO_M
 STRONG_CURVE_RAMP_IN_MPS = 4.0 * INCH_TO_M
 SHARP_CURVE_RAMP_IN_MPS = 5.0 * INCH_TO_M
 CURVE_RAMP_OUT_MPS = 8.0 * INCH_TO_M
-# Straight-road lane centering uses a filtered model-to-lane-center error. The
-# model path and lane-line estimates can move independently by a few pixels from
-# frame to frame; feeding that noise directly back through CameraOffset feels
-# like a slow left/right weave at larger correction limits.
-CENTER_ERROR_FILTER_TAU_S = 1.5
-CENTER_ERROR_DEADBAND_M = 1.0 * INCH_TO_M
-CENTER_REVERSAL_STABLE_SECONDS = 1.5
-CENTER_TARGET_STEP_M = 0.5 * INCH_TO_M
-CENTER_TARGET_STABLE_SECONDS = 1.5
-CENTER_TARGET_HOLD_SECONDS = 1.0
+# Position requests are relative to the model path, never to measured lane center.
+# Speed affects transition rate only. Preserve curve selection while stopped.
+POSITION_HOLD_SPEED_MS = 5.0 * CV.MPH_TO_MS
 LANE_CHANGE_BLINKER_LATCH_SECONDS = 2.5
 LANE_CHANGE_RECOVERY_SECONDS = 1.0
 LANE_CHANGE_HANDOFF_MPS = 6.0 * INCH_TO_M
-STRAIGHT_CENTER_RAMP_LOW_SPEED_IN_MPS = 2.0 * INCH_TO_M
-STRAIGHT_CENTER_RAMP_HIGH_SPEED_IN_MPS = 1.0 * INCH_TO_M
+POSITION_RAMP_LOW_SPEED_IN_MPS = 2.0 * INCH_TO_M
+POSITION_RAMP_HIGH_SPEED_IN_MPS = 1.0 * INCH_TO_M
 PREDICTIVE_LOOKAHEAD_START_S = 0.5
 PREDICTIVE_LOOKAHEAD_END_S = 2.5
 PREDICTIVE_DIRECTION_STABLE_FRAMES = 3
@@ -85,17 +77,10 @@ class LanePositionController:
     self.curve_offset_inches = 3
     self.curve_threshold_pct = 35
     self.lane_position_preference = 0
-    self.center_correction_inches = 5
-    self.adaptive_center_correction = False
-    self.center_minimum_speed = 15
-    self.center_full_speed = 30
-    self.center_highway_speed = 55
-    self.highway_center_correction_inches = 3
     self.lane_position_bias_inches = 3
-    self.nudge_offset_inches = 3
+    self.nudge_offset_inches = 5
+    self.nudge_max_inches = 10
     self.nudge_torque_threshold = DEFAULT_NUDGE_TORQUE_THRESHOLD
-    self.nudge_hold_seconds = 10
-    self.nudge_timer_display = True
     self.active_offset_display = True
     self.correction_alert_enabled = False
     self.vehicle_width_inches = DEFAULT_R1T_WIDTH_INCHES
@@ -109,17 +94,13 @@ class LanePositionController:
     self.last_output = None
     self.nudge_direction = 0
     self.nudge_magnitude_inches = 0
-    self.nudge_until = 0.0
     self.nudge_started_at = 0.0
-    self.last_nudge_timer_second = None
-    self.last_nudge_timer_heartbeat = 0.0
     self.nudge_timer_cleared = False
     self.last_active_offset_status = None
     self.last_active_offset_heartbeat = 0.0
     self.active_offset_status_cleared = False
     self.nudge_gesture_origin = None
     self.pending_nudge_direction = 0
-    self.pending_nudge_relatched = False
     self.pending_nudge_peak_torque = 0.0
     self.pending_nudge_action = "none"
     self.nudge_trigger_peak_torque = 0.0
@@ -136,14 +117,6 @@ class LanePositionController:
     self.predicted_curve_stable_frames = 0
     self.automatic_request_direction = 0
     self.automatic_output = 0.0
-    self.filtered_center_error = None
-    self.center_output_direction = 0
-    self.center_reversal_direction = 0
-    self.center_reversal_since = 0.0
-    self.center_target = 0.0
-    self.center_candidate = 0.0
-    self.center_candidate_since = 0.0
-    self.center_target_changed_at = 0.0
     self.lane_change_suppressed = False
     self.lane_change_blinker_until = 0.0
     self.lane_change_recovery_since = 0.0
@@ -189,95 +162,26 @@ class LanePositionController:
     self.curve_offset_inches = self._bounded_int_param("RivianPilotCurveOffsetInches", 3, 1, 10)
     self.curve_threshold_pct = self._bounded_int_param("RivianPilotCurveThreshold", 35, 10, 90)
     self.lane_position_preference = self._bounded_int_param("RivianPilotLanePositionPreference", 0, 0, 3)
-    self.center_correction_inches = self._bounded_int_param("RivianPilotCenterCorrectionInches", 5, 1, 10)
-    self.adaptive_center_correction = self._bool_param("RivianPilotAdaptiveCenterCorrection", False)
-    self.center_minimum_speed = self._bounded_int_param("RivianPilotCenterMinimumSpeed", 15, 5, 45)
-    self.center_full_speed = self._bounded_int_param("RivianPilotCenterFullSpeed", 30, 10, 55)
-    self.center_highway_speed = self._bounded_int_param("RivianPilotCenterHighwaySpeed", 55, 30, 85)
-    self.highway_center_correction_inches = self._bounded_int_param(
-      "RivianPilotHighwayCenterCorrectionInches", 3, 1, 10,
-    )
+    # Keep stored 2/3 meanings for upgrades; legacy Center (1) is now Default.
+    if self.lane_position_preference == 1:
+      self.lane_position_preference = 0
     self.lane_position_bias_inches = self._bounded_int_param("RivianPilotLanePositionBiasInches", 3, 1, 10)
-    self.nudge_offset_inches = self._bounded_int_param("RivianPilotNudgeOffsetInches", 3, 2, 10)
+    self.nudge_offset_inches = self._bounded_int_param("RivianPilotNudgeOffsetInches", 5, 2, 10)
+    self.nudge_max_inches = self._bounded_int_param("RivianPilotNudgeMaxInches", 10, 2, 10)
+    self.nudge_offset_inches = min(self.nudge_offset_inches, self.nudge_max_inches)
     self.nudge_torque_threshold = self._bounded_int_param("RivianPilotNudgeTorqueThresholdTenths", 7, 5, 15) / 10.0
-    self.nudge_hold_seconds = self._bounded_int_param("RivianPilotNudgeHoldSeconds", 10, 5, 1800)
-    self.nudge_timer_display = self._bool_param("RivianPilotNudgeTimerDisplay", True)
     self.active_offset_display = self._bool_param("RivianPilotActiveOffsetDisplay", True)
     self.correction_alert_enabled = self._bool_param("RivianPilotLaneCorrectionAlert", False)
     self.vehicle_width_inches = self._bounded_int_param("RivianPilotVehicleWidthInches", DEFAULT_R1T_WIDTH_INCHES, 78, 86)
     self.boundary_buffer_inches = self._bounded_int_param("RivianPilotBoundaryBufferInches", DEFAULT_BOUNDARY_BUFFER_INCHES, 3, 12)
     self.poor_road_offset_inches = self._bounded_int_param("RivianPilotPoorRoadOffsetInches", DEFAULT_POOR_ROAD_OFFSET_INCHES, 1, 10)
 
-  def _speed_ms(self, configured_speed: int) -> float:
-    return configured_speed * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS)
-
-  def _adaptive_center_limit_m(self, speed_ms: float) -> float:
-    low_limit = self.center_correction_inches * INCH_TO_M
-    if not self.adaptive_center_correction:
-      return low_limit
-    full = self._speed_ms(self.center_full_speed)
-    highway = self._speed_ms(self.center_highway_speed)
-    if not full < highway:
-      speed_factor = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
-      full, highway = 30 * speed_factor, 55 * speed_factor
-    high_limit = min(low_limit, self.highway_center_correction_inches * INCH_TO_M)
-    # Slowing down must not remove an already accepted lane-center correction.
-    # Low-speed target holding is handled separately from this amplitude cap.
-    if speed_ms <= full:
-      return low_limit
-    if speed_ms < highway:
-      blend = (speed_ms - full) / (highway - full)
-      return low_limit + blend * (high_limit - low_limit)
-    return high_limit
-
   @staticmethod
-  def _straight_center_ramp_mps(speed_ms: float) -> float:
+  def _position_ramp_mps(speed_ms: float) -> float:
     blend = max(0.0, min(1.0, (speed_ms - 25 * CV.MPH_TO_MS) / (55 * CV.MPH_TO_MS - 25 * CV.MPH_TO_MS)))
-    return STRAIGHT_CENTER_RAMP_LOW_SPEED_IN_MPS + blend * (
-      STRAIGHT_CENTER_RAMP_HIGH_SPEED_IN_MPS - STRAIGHT_CENTER_RAMP_LOW_SPEED_IN_MPS
+    return POSITION_RAMP_LOW_SPEED_IN_MPS + blend * (
+      POSITION_RAMP_HIGH_SPEED_IN_MPS - POSITION_RAMP_LOW_SPEED_IN_MPS
     )
-
-  def _clear_center_reversal(self) -> None:
-    self.center_output_direction = 0
-    self.center_reversal_direction = 0
-    self.center_reversal_since = 0.0
-
-  def _clear_center_target(self) -> None:
-    self.center_target = 0.0
-    self.center_candidate = 0.0
-    self.center_candidate_since = 0.0
-    self.center_target_changed_at = 0.0
-
-  def _stepped_center_correction(self, correction: float, now: float) -> tuple[float, str]:
-    """Accept persistent lane-center error in half-inch steps and hold it."""
-    correction, stability = self._stable_center_correction(correction, now)
-    if stability == "reversal_wait":
-      return self.center_target, stability
-    if stability == "reversal_zero_crossing":
-      # Pass the zero request through to the output rate limiter. Returning the
-      # old target here deadlocks the reversal detector waiting for zero.
-      self._clear_center_target()
-      return 0.0, stability
-    if abs(correction) < CENTER_ERROR_DEADBAND_M:
-      candidate = 0.0
-    else:
-      candidate = round(correction / CENTER_TARGET_STEP_M) * CENTER_TARGET_STEP_M
-    if abs(candidate - self.center_target) < CENTER_TARGET_STEP_M - 1e-6:
-      self.center_candidate = self.center_target
-      self.center_candidate_since = now
-      return self.center_target, "target_held"
-    if candidate != self.center_candidate:
-      self.center_candidate = candidate
-      self.center_candidate_since = now
-      return self.center_target, "target_wait"
-    if now - self.center_candidate_since < CENTER_TARGET_STABLE_SECONDS or now - self.center_target_changed_at < CENTER_TARGET_HOLD_SECONDS:
-      return self.center_target, "target_wait"
-    # Quantization supplies the half-inch steps; once the measured error has
-    # remained stable, accept that stepped target in one decision. The output
-    # rate limiter below still moves the vehicle gradually.
-    self.center_target = candidate
-    self.center_target_changed_at = now
-    return self.center_target, "target_step"
 
   @staticmethod
   def _native_lane_change_active(model) -> bool:
@@ -296,10 +200,9 @@ class LanePositionController:
     if self.nudge_direction:
       self._log("nudge_cancelled", reason="lane_change",
                 elapsed_seconds=round(max(0.0, now - self.nudge_started_at), 2),
-                remaining_seconds=round(max(0.0, self.nudge_until - now), 2))
+                magnitude_inches=self.nudge_magnitude_inches)
     self.nudge_direction = 0
     self.nudge_magnitude_inches = 0
-    self.nudge_until = 0.0
     self.nudge_started_at = 0.0
     self.nudge_gesture_origin = None
     self.pending_nudge_direction = 0
@@ -310,9 +213,6 @@ class LanePositionController:
     self.curve_direction = 0
     self.automatic_request_direction = 0
     self.automatic_output = 0.0
-    self.filtered_center_error = None
-    self._clear_center_reversal()
-    self._clear_center_target()
 
   def _update_lane_change_handoff(self, update_dt: float, now: float) -> None:
     max_step = LANE_CHANGE_HANDOFF_MPS * update_dt
@@ -324,59 +224,15 @@ class LanePositionController:
       self._log("lane_change_suppressed", published_offset_m=round(self.lane_change_handoff_output, 4))
       self.last_lane_change_log = now
 
-  def _stable_center_correction(self, correction: float, now: float) -> tuple[float, str]:
-    requested_direction = 1 if correction > 0.0 else -1 if correction < 0.0 else 0
-    if requested_direction == 0:
-      self.center_reversal_direction = 0
-      self.center_reversal_since = 0.0
-      return 0.0, "deadband"
-    if self.center_output_direction == 0 or requested_direction == self.center_output_direction:
-      self.center_output_direction = requested_direction
-      self.center_reversal_direction = 0
-      self.center_reversal_since = 0.0
-      return correction, "stable"
-    if requested_direction != self.center_reversal_direction:
-      self.center_reversal_direction = requested_direction
-      self.center_reversal_since = now
-    if now - self.center_reversal_since < CENTER_REVERSAL_STABLE_SECONDS:
-      return 0.0, "reversal_wait"
-    # The rate limiter below must return the prior correction through zero
-    # before this newly stable opposite direction is allowed to build.
-    if self.lane_position_preference == 1 and self.automatic_output * self.center_output_direction > 0.5 * INCH_TO_M:
-      return 0.0, "reversal_zero_crossing"
-    self.center_output_direction = requested_direction
-    self.center_reversal_direction = 0
-    self.center_reversal_since = 0.0
-    return correction, "reversal_accepted"
-
   def _clear_nudge_timer(self) -> None:
     if self.nudge_timer_cleared:
       return
-    self.last_nudge_timer_second = None
-    self.last_nudge_timer_heartbeat = 0.0
     try:
       self.params_memory.put("RivianPilotNudgeTimerRemaining", 0)
       self.params_memory.put("RivianPilotNudgeTimerHeartbeat", 0.0)
     except Exception:
       pass
     self.nudge_timer_cleared = True
-
-  def _publish_nudge_timer(self, now: float) -> None:
-    if not self.nudge_timer_display or self.nudge_direction == 0 or now >= self.nudge_until:
-      self._clear_nudge_timer()
-      return
-    remaining = max(1, int(math.ceil(self.nudge_until - now)))
-    try:
-      self.nudge_timer_cleared = False
-      if remaining != self.last_nudge_timer_second:
-        self.params_memory.put("RivianPilotNudgeTimerDirection", "left" if self.nudge_direction > 0 else "right")
-        self.params_memory.put("RivianPilotNudgeTimerRemaining", remaining)
-        self.last_nudge_timer_second = remaining
-      if now - self.last_nudge_timer_heartbeat >= 0.5:
-        self.params_memory.put("RivianPilotNudgeTimerHeartbeat", float(now))
-        self.last_nudge_timer_heartbeat = now
-    except Exception as e:
-      self._log("nudge_timer_failure_suppressed", error_type=type(e).__name__)
 
   def _clear_active_offset_status(self) -> None:
     if self.active_offset_status_cleared:
@@ -393,7 +249,7 @@ class LanePositionController:
 
   @staticmethod
   def _offset_source_label(source: str) -> str:
-    if source == "manual_authoritative":
+    if source == "manual_nudge":
       return "Manual Nudge"
     if source.startswith("automatic_curve"):
       return "Curve Offset"
@@ -409,13 +265,10 @@ class LanePositionController:
       "fork_hold": "Fork detected",
       "geometry_wait": "Lane confidence low",
       "ramp_in": "Ramping smoothly",
-      "reversal_wait": "Direction stabilizing",
-      "reversal_zero_crossing": "Returning through center",
-      "additional_nudge_limited": "Additional nudge limited",
     }.get(reason, "")
 
   def _publish_active_offset_status(self, requested_m: float, applied_m: float, source: str,
-                                    limiter_reason: str, center_stability_state: str, now: float) -> None:
+                                    limiter_reason: str, now: float) -> None:
     if not self.active_offset_display or not self.go_live:
       self._clear_active_offset_status()
       return
@@ -433,14 +286,12 @@ class LanePositionController:
       title = f"{source_label} • {direction} {applied_inches:.1f} in"
     else:
       title = f"{source_label} • {direction} blocked"
-    effective_limiter = limiter_reason
-    if center_stability_state in ("reversal_wait", "reversal_zero_crossing"):
-      effective_limiter = center_stability_state
-    limiter = self._limiter_label(effective_limiter)
+    limiter = self._limiter_label(limiter_reason)
     detail = limiter
-    if source == "manual_authoritative" and self.nudge_until > now:
-      remaining = max(1, int(math.ceil(self.nudge_until - now)))
-      detail = f"{remaining // 60}:{remaining % 60:02d} remaining" if remaining >= 60 else f"{remaining}s remaining"
+    if self.nudge_direction:
+      direction = "Left" if self.nudge_direction > 0 else "Right"
+      detail = ("Held until canceled" if source == "manual_nudge" else
+                f"Nudge saved: {direction} {self.nudge_magnitude_inches} in")
     if limiter and requested_inches >= applied_inches + 0.25:
       detail = f"{limiter} • requested {requested_inches:.1f} in"
     status = (title, detail)
@@ -456,18 +307,6 @@ class LanePositionController:
     except Exception as e:
       # Display telemetry is optional and cannot alter the control output.
       self._log("active_offset_display_failure_suppressed", error_type=type(e).__name__)
-
-  def _stable_center_error(self, compensated_error: float, update_dt: float) -> float:
-    """Filter lane-center noise while preserving the configured hard limit."""
-    compensated_error = self._finite(compensated_error)
-    if self.filtered_center_error is None:
-      self.filtered_center_error = compensated_error
-    else:
-      alpha = 1.0 - math.exp(-max(0.0, update_dt) / CENTER_ERROR_FILTER_TAU_S)
-      self.filtered_center_error += alpha * (compensated_error - self.filtered_center_error)
-    if abs(self.filtered_center_error) < CENTER_ERROR_DEADBAND_M:
-      return 0.0
-    return self.filtered_center_error
 
   def _publish_correction_alert(self, target_m: float, source: str, now: float) -> None:
     if (not self.correction_alert_enabled or not self.go_live or
@@ -584,23 +423,23 @@ class LanePositionController:
     boundary_buffer_m = self.boundary_buffer_inches * INCH_TO_M
     # position.y at the lookahead is the model's future planned path, not the
     # truck's current physical position. Use the near-field lane boundaries
-    # around vehicle center (y=0) for movement clearance, while retaining the
-    # planned-path clearances for diagnostics and fork/corridor validation.
+    # around vehicle center (y=0) and the planned path for movement clearance.
+    # Keep signed deficits so an already-crossed margin reduces the next target.
     planned_left_clearance = path - left - half_vehicle_width_m - boundary_buffer_m
     planned_right_clearance = right - path - half_vehicle_width_m - boundary_buffer_m
     vehicle_left_clearance = -near_left - half_vehicle_width_m - boundary_buffer_m
     vehicle_right_clearance = near_right - half_vehicle_width_m - boundary_buffer_m
     lane_center = (left + right) / 2.0
-    return (width, path, lane_center, max(0.0, planned_left_clearance), max(0.0, planned_right_clearance),
-            max(0.0, vehicle_left_clearance), max(0.0, vehicle_right_clearance),
+    return (width, path, lane_center, planned_left_clearance, planned_right_clearance,
+            vehicle_left_clearance, vehicle_right_clearance,
             float(probs[1]), float(probs[2]), width_delta, near_width)
 
   def _sample_geometry_if_authoritative(self, model, corridor_horizon_m: float):
     try:
       return self._sample_geometry(model, corridor_horizon_m), "authoritative"
-    except ValueError as e:
-      # Lane geometry is an optional guard for automatic movement. Weak or
-      # missing lane lines never cancel an authoritative manual nudge.
+    except (ValueError, TypeError, AttributeError, IndexError, OverflowError) as e:
+      # Unknown geometry blocks custom movement, but does not erase a held
+      # manual preference. A fresh valid reference is required before reapplying it.
       return None, str(e)
 
   @staticmethod
@@ -691,15 +530,13 @@ class LanePositionController:
       now = time.monotonic()
       self._log("nudge_cancelled", reason=reason,
                 elapsed_seconds=round(max(0.0, now - self.nudge_started_at), 2),
-                remaining_seconds=round(max(0.0, self.nudge_until - now), 2))
+                magnitude_inches=self.nudge_magnitude_inches)
     self.nudge_direction = 0
     self.nudge_magnitude_inches = 0
-    self.nudge_until = 0.0
     self.nudge_started_at = 0.0
     self._clear_nudge_timer()
     self.nudge_gesture_origin = None
     self.pending_nudge_direction = 0
-    self.pending_nudge_relatched = False
     self.pending_nudge_peak_torque = 0.0
     self.pending_nudge_action = "none"
     self.nudge_trigger_peak_torque = 0.0
@@ -715,9 +552,6 @@ class LanePositionController:
     self.predicted_curve_stable_frames = 0
     self.automatic_request_direction = 0
     self.automatic_output = 0.0
-    self.filtered_center_error = None
-    self._clear_center_reversal()
-    self._clear_center_target()
     self.lane_change_suppressed = False
     self.lane_change_blinker_until = 0.0
     self.lane_change_recovery_since = 0.0
@@ -735,10 +569,12 @@ class LanePositionController:
       previous_lane_position_preference = self.lane_position_preference
       self.get_params()
       self.last_param_read = now
-      if self.lane_position_preference != previous_lane_position_preference:
-        self.filtered_center_error = None
-        self._clear_center_reversal()
-        self._clear_center_target()
+      if self.lane_position_preference != previous_lane_position_preference or not self.nudge_enabled:
+        self.nudge_direction = 0
+        self.nudge_magnitude_inches = 0
+        self.nudge_gesture_origin = None
+        self.pending_nudge_direction = 0
+        self.pending_nudge_action = "none"
       if self.go_live and not previous_go_live:
         # Observation may have a fully ramped simulated output. A live session
         # must always start from zero and build a fresh geometry reference.
@@ -777,78 +613,51 @@ class LanePositionController:
 
     torque = self._finite(CS.steeringTorque)
     if CS.steeringPressed:
+      # Steering always overrides the offset. Only a completed gesture changes
+      # the stored request; sustained pressure cannot produce repeated increments.
       if self.nudge_gesture_origin is None:
         self.nudge_gesture_origin = self.nudge_direction
-      previous_nudge_direction = self.nudge_gesture_origin
-      within_nudge_grace = self.nudge_direction != 0 and now - self.nudge_started_at <= NUDGE_CANCEL_GRACE_SECONDS
-      if self.nudge_direction and not within_nudge_grace:
-        self._log("nudge_cancelled", reason="driver_steering",
-                  elapsed_seconds=round(max(0.0, now - self.nudge_started_at), 2),
-                  remaining_seconds=round(max(0.0, self.nudge_until - now), 2))
-      self.curve_active = False
-      self.curve_direction = 0
-      self.curve_reference_samples = []
-      self.curve_reference_clearance = None
-      self.curve_geometry_misses = 0
-      self.fork_hold = False
-      self.fork_recovery_frames = 0
-      self.automatic_output = 0.0
-      self.automatic_request_direction = 0
-      self.filtered_center_error = None
-      self._clear_center_reversal()
-      self._clear_center_target()
-      if not within_nudge_grace:
-        self.nudge_direction = 0
-        self.nudge_until = 0.0
-        self.nudge_started_at = 0.0
-        self.nudge_trigger_peak_torque = 0.0
-      self._clear_nudge_timer()
-      if abs(torque) >= self.nudge_torque_threshold:
+      if self.nudge_enabled and abs(torque) >= self.nudge_torque_threshold:
         candidate_direction = 1 if torque > 0.0 else -1
         if self.pending_nudge_direction != candidate_direction:
           self.pending_nudge_peak_torque = torque
         elif abs(torque) > abs(self.pending_nudge_peak_torque):
           self.pending_nudge_peak_torque = torque
         self.pending_nudge_direction = candidate_direction
-        if previous_nudge_direction and candidate_direction != previous_nudge_direction:
-          self.pending_nudge_action = "cancel_opposite"
-        elif previous_nudge_direction and candidate_direction == previous_nudge_direction:
-          self.pending_nudge_action = "increment"
-        else:
-          self.pending_nudge_action = "start"
-        self.pending_nudge_relatched = self.pending_nudge_action == "increment"
+        self.pending_nudge_action = ("cancel_opposite" if self.nudge_gesture_origin and
+                                     candidate_direction != self.nudge_gesture_origin else
+                                     "increment" if self.nudge_gesture_origin else "start")
+      self.curve_reference_samples = []
+      self.curve_reference_clearance = None
+      self.automatic_request_direction = 0
+      self.automatic_output = 0.0
+      self._clear_nudge_timer()
       self._publish(0.0)
       return
     if self.nudge_enabled and self.pending_nudge_direction:
       action = self.pending_nudge_action
-      relatch = self.pending_nudge_relatched
       if action == "cancel_opposite":
         self.nudge_direction = 0
         self.nudge_magnitude_inches = 0
-        self.nudge_until = 0.0
         self.nudge_started_at = 0.0
         self._log("nudge_neutralized", requested_direction=self.pending_nudge_direction)
       else:
         self.nudge_direction = self.pending_nudge_direction
-        self.nudge_magnitude_inches = (min(10, max(self.nudge_offset_inches, self.nudge_magnitude_inches + 1))
-                                       if action == "increment" else self.nudge_offset_inches)
-        self.nudge_until = now + self.nudge_hold_seconds
+        self.nudge_magnitude_inches = min(self.nudge_max_inches,
+          self.nudge_magnitude_inches + 1 if action == "increment" else self.nudge_offset_inches)
         self.nudge_started_at = now
-      self.nudge_trigger_peak_torque = self.pending_nudge_peak_torque
-      self.nudge_gesture_origin = None
-      self.pending_nudge_direction = 0
-      self.pending_nudge_relatched = False
-      self.pending_nudge_action = "none"
-      self.pending_nudge_peak_torque = 0.0
-      if action != "cancel_opposite":
-        self._log("nudge_relatched" if relatch else "nudge_started",
-                direction=self.nudge_direction, hold_seconds=self.nudge_hold_seconds,
-                magnitude_inches=self.nudge_magnitude_inches,
-                trigger_peak_torque=round(self.nudge_trigger_peak_torque, 3),
-                configured_torque_threshold=round(self.nudge_torque_threshold, 2),
-                activation_after_release=True, cancellation_grace_seconds=NUDGE_CANCEL_GRACE_SECONDS)
-
+        self.nudge_trigger_peak_torque = self.pending_nudge_peak_torque
+        self._log("nudge_incremented" if action == "increment" else "nudge_started",
+                  direction=self.nudge_direction, magnitude_inches=self.nudge_magnitude_inches,
+                  trigger_peak_torque=round(self.nudge_trigger_peak_torque, 3),
+                  configured_torque_threshold=round(self.nudge_torque_threshold, 2),
+                  activation_after_release=True, persistent=True)
     self.nudge_gesture_origin = None
+    self.pending_nudge_direction = 0
+    self.pending_nudge_action = "none"
+    self.pending_nudge_peak_torque = 0.0
+    self._clear_nudge_timer()  # Clear legacy countdown telemetry; there is no expiry.
+
     desired_curvature = self._finite(controls.desiredCurvature)
     lat_accel = desired_curvature * max(self._finite(CS.vEgo), 0.0) ** 2
     current_curve_strength = min(100.0, abs(lat_accel) / MAX_CURVE_LAT_ACCEL * 100.0)
@@ -875,377 +684,149 @@ class LanePositionController:
     curve_lat_accel = predicted_lat_accel if use_prediction else lat_accel
     curve_strength = predicted_curve_strength if use_prediction else current_curve_strength
 
-    requested = 0.0
-    source = "none"
-    geometry = None
-    geometry_status = "not_needed"
-    base_offset = 0.0
-    movement_clearance = None
-    safety_capped = False
-    limiter_reason = "inactive"
-    ramp_in_mps = CURVE_RAMP_IN_MPS
-    curve_avoidance_request = 0.0
-    lane_position_request = 0.0
-    measured_lane_center = None
-    model_center_error = None
-    compensated_center_error = None
-    filtered_center_error = None
-    center_correction = 0.0
-    center_limit_m = 0.0
-    center_stability_state = "inactive"
-    reference_state = "not_needed"
-    target = 0.0
-    base_camera_offset = 0.0
-    try:
-      base_camera_offset = self._finite(self.params.get("CameraOffset", return_default=True))
-    except (TypeError, ValueError, OverflowError):
-      base_camera_offset = 0.0
-    if self.nudge_direction and now < self.nudge_until:
-      # Manual nudge is an explicit driver request. It is never canceled,
-      # delayed, or capped by model lane confidence or geometry.
-      requested = self.nudge_direction * (self.nudge_magnitude_inches or self.nudge_offset_inches) * INCH_TO_M
-      requested = max(-MAX_MANUAL_OFFSET_M, min(MAX_MANUAL_OFFSET_M, requested))
-      base_authoritative_m = self.nudge_direction * self.nudge_offset_inches * INCH_TO_M
-      additional_request_m = requested - base_authoritative_m
-      applied = requested
-      if abs(additional_request_m) > 1e-6:
-        corridor_horizon_m = max(SAMPLE_DISTANCE_M, min(MAX_CORRIDOR_HORIZON_M,
-                                                        max(self._finite(CS.vEgo), 0.0) * PREDICTIVE_LOOKAHEAD_END_S))
-        nudge_geometry, nudge_geometry_status = self._sample_geometry_if_authoritative(model, corridor_horizon_m)
-        if nudge_geometry is not None:
-          (_, _, _, _, _, vehicle_left_clearance, vehicle_right_clearance,
-           _, _, _, _) = nudge_geometry
-          additional_clearance = vehicle_left_clearance if self.nudge_direction > 0 else vehicle_right_clearance
-          approved_additional_m = min(abs(additional_request_m), max(0.0, additional_clearance))
-          applied = base_authoritative_m + math.copysign(approved_additional_m, additional_request_m)
-          if approved_additional_m + 1e-6 < abs(additional_request_m):
-            limiter_reason = "additional_nudge_limited"
-        else:
-          # The original first nudge remains authoritative. An increment needs
-          # a current painted-lane clearance measurement; otherwise retain the
-          # already accepted base offset.
-          applied = base_authoritative_m
-          limiter_reason = "additional_nudge_limited"
-          geometry_status = nudge_geometry_status
-      source = "manual_authoritative"
-      self.curve_active = False
-      self.curve_direction = 0
+    # Curves temporarily replace, rather than add to, the saved straight request.
+    release_threshold = self.curve_threshold_pct * CURVE_RELEASE_RATIO
+    was_curve_active = self.curve_active
+    moving = CS.vEgo > POSITION_HOLD_SPEED_MS
+    next_curve_active = self.curve_enabled and (
+      curve_strength >= (release_threshold if was_curve_active else self.curve_threshold_pct)
+      if moving else was_curve_active
+    )
+    next_direction = 1 if curve_lat_accel > 0.0 else -1 if curve_lat_accel < 0.0 else 0
+    if was_curve_active and next_curve_active:
+      next_direction = self.curve_direction
+    self.curve_active = next_curve_active
+    if next_curve_active and not was_curve_active:
+      self.curve_episode_id += 1
+      self.curve_episode_started = now
+      self.curve_direction = next_direction
+      self._log("curve_started", episode_id=self.curve_episode_id,
+                turn_direction="left" if next_direction > 0 else "right",
+                configured_offset_inches=self.curve_offset_inches)
+
+    lane_position_request = ({2: 1, 3: -1}.get(self.lane_position_preference, 0) *
+                             self.lane_position_bias_inches * INCH_TO_M)
+    nudge_request = self.nudge_direction * min(self.nudge_magnitude_inches or self.nudge_offset_inches,
+                                              self.nudge_max_inches) * INCH_TO_M
+    curve_request = self.curve_direction * self.curve_offset_inches * INCH_TO_M if self.curve_active else 0.0
+    if self.curve_active:
+      requested, source = curve_request, "automatic_curve_referenced"
+    elif self.nudge_direction:
+      requested, source = nudge_request, "manual_nudge"
+    elif self.lane_position_preference:
+      requested, source = lane_position_request, "lane_position_referenced"
+    else:
+      requested, source = 0.0, "none"
+    requested = max(-MAX_MANUAL_OFFSET_M, min(MAX_MANUAL_OFFSET_M, requested))
+    request_direction = 1 if requested > 0 else -1 if requested < 0 else 0
+    if request_direction != self.automatic_request_direction:
       self.curve_reference_samples = []
       self.curve_reference_clearance = None
       self.curve_geometry_misses = 0
-      self.fork_hold = False
-      self.fork_recovery_frames = 0
-      self.automatic_output = 0.0
-      self.filtered_center_error = None
-      self._clear_center_reversal()
-      self._publish_nudge_timer(now)
-    else:
-      if self.nudge_direction:
-        # Start automatic handback at the command actually published by the
-        # nudge, then apply the normal geometry checks and rate limits.
-        self.automatic_output = self.last_output or 0.0
-        self._log("nudge_expired", direction=self.nudge_direction,
-                  elapsed_seconds=round(max(0.0, now - self.nudge_started_at), 2))
-      self.nudge_direction = 0
-      self.nudge_magnitude_inches = 0
-      self.nudge_until = 0.0
-      self.nudge_started_at = 0.0
-      self._clear_nudge_timer()
-      release_threshold = self.curve_threshold_pct * CURVE_RELEASE_RATIO
-      was_curve_active = self.curve_active
-      next_curve_active = self.curve_enabled and (
-        curve_strength >= (release_threshold if self.curve_active else self.curve_threshold_pct)
-      )
-      next_curve_direction = 1 if curve_lat_accel > 0.0 else -1 if curve_lat_accel < 0.0 else 0
-      # Once a curve episode is established, do not allow prediction noise or
-      # a visible future bend to reverse the correction while still in it.
-      # A new direction is accepted only after the current episode releases.
-      if was_curve_active and next_curve_active and self.curve_direction:
-        next_curve_direction = self.curve_direction
-        if next_curve_direction * curve_lat_accel < 0.0:
-          curve_lat_accel = math.copysign(abs(curve_lat_accel), next_curve_direction)
-      new_episode = next_curve_active and (
-        not was_curve_active or next_curve_direction != self.curve_direction
-      )
-      self.curve_active = next_curve_active
-      if new_episode:
-        self.curve_episode_id += 1
-        self.curve_episode_started = now
-        self.curve_direction = next_curve_direction
-        self.curve_reference_samples = []
-        self.curve_reference_clearance = None
+      self.automatic_request_direction = request_direction
+
+    geometry = None
+    geometry_status = "not_needed"
+    movement_clearance = None
+    reference_state = "inactive"
+    limiter_reason = "approved"
+    safety_capped = False
+    target = 0.0
+    if request_direction:
+      horizon = max(SAMPLE_DISTANCE_M, min(MAX_CORRIDOR_HORIZON_M,
+                    max(self._finite(CS.vEgo), 0.0) * PREDICTIVE_LOOKAHEAD_END_S))
+      geometry, geometry_status = self._sample_geometry_if_authoritative(model, horizon)
+      if geometry is not None:
+        (width, path, lane_center, planned_left, planned_right, vehicle_left, vehicle_right,
+         left_prob, right_prob, width_delta, near_width) = geometry
         self.curve_geometry_misses = 0
-        self.fork_hold = False
-        self.fork_recovery_frames = 0
-        # Preserve continuity while collecting the new curve reference.
-        self.automatic_request_direction = 0
-        self._log("curve_started", episode_id=self.curve_episode_id,
-                  turn_direction="left" if next_curve_direction > 0 else "right",
-                  configured_offset_inches=self.curve_offset_inches,
-                  configured_threshold_pct=self.curve_threshold_pct,
-                  configured_lane_position=self.lane_position_preference,
-                  configured_center_correction_inches=self.center_correction_inches,
-                  configured_lane_position_inches=self.lane_position_bias_inches,
-                  base_camera_offset_m=round(base_camera_offset, 4))
-      position_active = self.lane_position_preference != 0
-      automatic_active = position_active or (self.curve_active and curve_lat_accel != 0.0)
-      if automatic_active:
-        if self.curve_active and curve_lat_accel != 0.0:
-          # The model transform's physical response on the Rivian is opposite
-          # the historical assumption here. This sign is intentionally local
-          # to curve avoidance; lane position and manual nudge retain theirs.
-          base_offset = self.curve_offset_inches * INCH_TO_M
-          curve_avoidance_request = math.copysign(base_offset, curve_lat_accel)
-
-        corridor_horizon_m = max(SAMPLE_DISTANCE_M, min(MAX_CORRIDOR_HORIZON_M,
-                                                        max(self._finite(CS.vEgo), 0.0) * PREDICTIVE_LOOKAHEAD_END_S))
-        geometry, geometry_status = self._sample_geometry_if_authoritative(model, corridor_horizon_m)
-        if geometry is not None:
-          (width, path, measured_lane_center, planned_left_clearance, planned_right_clearance,
-           vehicle_left_clearance, vehicle_right_clearance, left_prob, right_prob, width_delta, near_width) = geometry
-          model_center_error = path - measured_lane_center
-          # The model path reacts to our published transform. Add the current
-          # output back so persistent positioning converges instead of
-          # canceling itself on the next model frame.
-          published_feedback = self.last_output or 0.0
-          compensated_center_error = model_center_error + published_feedback
-          holding_center = not self.curve_active and CS.vEgo <= self._speed_ms(self.center_minimum_speed)
-          filtered_center_error = (self.filtered_center_error if holding_center and self.filtered_center_error is not None
-                                   else self._stable_center_error(compensated_center_error, update_dt))
-          center_limit_m = self._adaptive_center_limit_m(max(self._finite(CS.vEgo), 0.0))
-          raw_center_correction = max(-center_limit_m, min(center_limit_m, filtered_center_error))
-          if self.curve_active:
-            center_correction = raw_center_correction
-            center_stability_state = "curve_priority"
-            self._clear_center_reversal()
-          elif holding_center:
-            center_correction = max(-center_limit_m, min(center_limit_m, self.center_target))
-            center_stability_state = "low_speed_hold"
-            # Resume requires a fresh stable candidate, not a timer that elapsed
-            # while waiting at a stop. Boundary checks below remain authoritative.
-            self.center_candidate_since = now
-            self.center_reversal_since = now
-          else:
-            center_correction, center_stability_state = self._stepped_center_correction(raw_center_correction, now)
-          bias_m = self.lane_position_bias_inches * INCH_TO_M
-          if self.lane_position_preference == 1:  # measured center
-            lane_position_request = center_correction
-          elif self.lane_position_preference == 2:  # driver-left of measured center
-            lane_position_request = center_correction + bias_m
-          elif self.lane_position_preference == 3:  # driver-right of measured center
-            lane_position_request = center_correction - bias_m
-
-        # Curve avoidance is a one-sided minimum safety requirement. A lane
-        # preference may move farther toward the outside, but can never pull
-        # the target back toward the inside of the active curve.
-        requested = lane_position_request
-        if curve_avoidance_request > 0.0:
-          requested = max(requested, curve_avoidance_request)
-        elif curve_avoidance_request < 0.0:
-          requested = min(requested, curve_avoidance_request)
-        requested = max(-MAX_AUTOMATIC_OFFSET_M, min(MAX_AUTOMATIC_OFFSET_M, requested))
-        request_direction = 1 if requested > 0.0 else -1 if requested < 0.0 else 0
-        if request_direction != self.automatic_request_direction:
-          previous_direction = self.automatic_request_direction
-          self.curve_reference_samples = []
-          self.curve_reference_clearance = None
-          self.curve_geometry_misses = 0
-          self.fork_recovery_frames = 0
-          self.automatic_request_direction = request_direction
-          if previous_direction != 0:
-            self._log("movement_direction_changed", episode_id=self.curve_episode_id,
-                      previous_direction=previous_direction, requested_direction=request_direction,
-                      configured_lane_position=self.lane_position_preference)
-        source = "automatic_curve_referenced" if self.curve_active else "lane_position_referenced"
-        if geometry is not None:
-          movement_clearance = vehicle_left_clearance if requested > 0.0 else vehicle_right_clearance
-          self.curve_geometry_misses = 0
-          if self.fork_hold:
-            self.fork_recovery_frames += 1
-            if self.fork_recovery_frames >= FORK_RECOVERY_STABLE_FRAMES:
-              self.fork_hold = False
-              self.fork_recovery_frames = 0
-              self.curve_reference_samples = []
-              self.curve_reference_clearance = None
-              self._log("fork_recovered", episode_id=self.curve_episode_id)
-          if not self.fork_hold:
-            # The model path reacts to the published camera transform. Add the
-            # current output back before filtering so the feature cannot cancel
-            # itself, while allowing a bad initial sample to recover.
-            vehicle_width_m = self.vehicle_width_inches * INCH_TO_M
-            boundary_buffer_m = self.boundary_buffer_inches * INCH_TO_M
-            total_clearance_budget = max(0.0, near_width - vehicle_width_m - 2.0 * boundary_buffer_m)
-            published_feedback = self.last_output or 0.0
-            compensated_clearance = min(total_clearance_budget,
-                                        max(0.0, movement_clearance + abs(published_feedback)))
-            self.curve_reference_samples.append(compensated_clearance)
-            self.curve_reference_samples = self.curve_reference_samples[-CURVE_CLEARANCE_FILTER_SAMPLES:]
-            if len(self.curve_reference_samples) >= CURVE_REFERENCE_SAMPLES:
-              ordered = sorted(self.curve_reference_samples)
-              self.curve_reference_clearance = ordered[len(ordered) // 2]
-              if len(self.curve_reference_samples) == CURVE_REFERENCE_SAMPLES:
-                self._log("curve_reference_ready", episode_id=self.curve_episode_id,
-                          reference_clearance_m=round(self.curve_reference_clearance, 4),
-                          lane_width_m=round(width, 3))
-          reference_state = "ready" if self.curve_reference_clearance is not None else "collecting"
-        else:
-          self.curve_geometry_misses += 1
-          if self.curve_geometry_misses >= CURVE_GEOMETRY_MISS_LIMIT:
-            self.filtered_center_error = None
-            self._clear_center_reversal()
-            self._clear_center_target()
-          reference_state = "missing"
-          if geometry_status == "fork or merge":
-            if not self.fork_hold:
-              self._log("fork_hold", episode_id=self.curve_episode_id)
-            self.fork_hold = True
+        if self.fork_hold:
+          self.fork_recovery_frames += 1
+          if self.fork_recovery_frames >= FORK_RECOVERY_STABLE_FRAMES:
+            self.fork_hold = False
             self.fork_recovery_frames = 0
-            self.curve_reference_samples = []
-            self.curve_reference_clearance = None
-            source = "automatic_curve_fork_hold" if self.curve_active else "lane_position_fork_hold"
-
-        if not self.fork_hold and self.curve_reference_clearance is not None and self.curve_geometry_misses < CURVE_GEOMETRY_MISS_LIMIT:
-          target = math.copysign(min(abs(requested), self.curve_reference_clearance), requested)
-          safety_capped = abs(target) + 1e-6 < abs(requested)
-          limiter_reason = "boundary_clearance" if safety_capped else "approved"
-        elif (self.curve_active and not self.fork_hold and self.relaxed_geometry and
-              self.curve_geometry_misses >= CURVE_GEOMETRY_MISS_LIMIT):
-          # Explicit opt-in for poorly marked roads. The configured request is
-          # bounded again below and remains subordinate to driver steering and
-          # core control.
-          # The driver selects up to ten inches, but weak geometry cannot prove
-          # opposite-boundary clearance. Keep the unverified effective cap at
-          # three inches; logs and alerts always report the approved value.
-          unverified_cap_m = min(self.poor_road_offset_inches, 3) * INCH_TO_M
-          target = math.copysign(min(abs(requested), unverified_cap_m), requested)
-          reference_state = "relaxed"
-          safety_capped = abs(target) + 1e-6 < abs(requested)
-          limiter_reason = "poor_road_cap" if safety_capped else "poor_road_approved"
-        else:
-          # Automatic movement waits for a clean painted-lane reference and
-          # ramps out after persistent geometry loss. Core behavior remains.
-          target = 0.0
-          safety_capped = True
-          limiter_reason = "fork_hold" if self.fork_hold else "geometry_wait"
-
-        if self.curve_active and curve_strength >= 75.0:
-          ramp_in_mps = SHARP_CURVE_RAMP_IN_MPS
-        elif self.curve_active and curve_strength >= 55.0:
-          ramp_in_mps = STRONG_CURVE_RAMP_IN_MPS
-        if not self.curve_active and self.adaptive_center_correction:
-          ramp_in_mps = self._straight_center_ramp_mps(max(self._finite(CS.vEgo), 0.0))
-        if not self.curve_active and limiter_reason == "approved":
-          # Preference changes and normal center corrections use the same slow
-          # rate in both directions. Safety-driven releases retain the fast rate.
-          rate = ramp_in_mps
-        else:
-          rate = ramp_in_mps if abs(target) > abs(self.automatic_output) else CURVE_RAMP_OUT_MPS
-        max_step = rate * update_dt
-        delta = max(-max_step, min(max_step, target - self.automatic_output))
-        self.automatic_output += delta
-        if abs(self.automatic_output - target) > 1e-6 and limiter_reason == "approved":
-          limiter_reason = "ramp_in"
-        if abs(self.automatic_output) < 1e-6:
-          self.automatic_output = 0.0
-        applied = self.automatic_output
+            self._log("fork_recovered", episode_id=self.curve_episode_id)
+        # Both near-body and planned-path clearance constrain the movement.
+        # Restore only the signed feedback in the requested direction: adding
+        # abs(output) on a reversal would incorrectly enlarge the opposite budget.
+        movement_clearance = min(vehicle_left, planned_left) if request_direction > 0 else min(vehicle_right, planned_right)
+        budget = max(0.0, near_width - (self.vehicle_width_inches + 2 * self.boundary_buffer_inches) * INCH_TO_M)
+        compensated_clearance = min(budget, max(0.0, movement_clearance + request_direction * (self.last_output or 0.0)))
+        if not self.fork_hold:
+          self.curve_reference_samples.append(compensated_clearance)
+          self.curve_reference_samples = self.curve_reference_samples[-CURVE_CLEARANCE_FILTER_SAMPLES:]
+          if len(self.curve_reference_samples) >= CURVE_REFERENCE_SAMPLES:
+            ordered = sorted(self.curve_reference_samples)
+            self.curve_reference_clearance = ordered[len(ordered) // 2]
+        reference_state = "ready" if self.curve_reference_clearance is not None else "collecting"
       else:
-        target = 0.0
-        limiter_reason = "curve_release"
-        reference_state = "releasing" if abs(self.automatic_output) > 0.0 else "inactive"
-        max_step = CURVE_RAMP_OUT_MPS * update_dt
-        delta = max(-max_step, min(max_step, target - self.automatic_output))
-        self.automatic_output += delta
-        if abs(self.automatic_output) < 1e-6:
-          self.automatic_output = 0.0
-          self.curve_direction = 0
-          self.curve_episode_started = 0.0
+        self.curve_geometry_misses += 1
+        reference_state = "missing"
+        if geometry_status == "fork or merge":
+          self.fork_hold = True
+          self.fork_recovery_frames = 0
           self.curve_reference_samples = []
           self.curve_reference_clearance = None
-          self.curve_geometry_misses = 0
-          self.fork_hold = False
-          self.fork_recovery_frames = 0
-          self.automatic_request_direction = 0
-        applied = self.automatic_output
+          source = "automatic_curve_fork_hold" if self.curve_active else source
+        if self.curve_geometry_misses >= CURVE_GEOMETRY_MISS_LIMIT:
+          self.curve_reference_samples = []
+          self.curve_reference_clearance = None
+      if not self.fork_hold and self.curve_reference_clearance is not None and self.curve_geometry_misses < CURVE_GEOMETRY_MISS_LIMIT:
+        clearance = self.curve_reference_clearance
+        if geometry is not None:
+          clearance = min(clearance, compensated_clearance)
+        target = math.copysign(min(abs(requested), clearance), requested)
+        safety_capped = abs(target) + 1e-6 < abs(requested)
+        limiter_reason = "boundary_clearance" if safety_capped else "approved"
+      elif (self.curve_active and not self.fork_hold and self.relaxed_geometry and
+            self.curve_geometry_misses >= CURVE_GEOMETRY_MISS_LIMIT):
+        target = math.copysign(min(abs(requested), min(self.poor_road_offset_inches, 3) * INCH_TO_M), requested)
+        safety_capped = abs(target) + 1e-6 < abs(requested)
+        limiter_reason = "poor_road_cap" if safety_capped else "poor_road_approved"
+      else:
+        safety_capped = True
+        limiter_reason = "fork_hold" if self.fork_hold else "geometry_wait"
+
+    # A single bounded output carries every handoff, including nudge cancellation
+    # and curve exit. Speed changes the slew rate, never the requested distance.
+    rate = self._position_ramp_mps(max(self._finite(CS.vEgo), 0.0))
+    if self.curve_active:
+      rate = SHARP_CURVE_RAMP_IN_MPS if curve_strength >= 75 else STRONG_CURVE_RAMP_IN_MPS if curve_strength >= 55 else CURVE_RAMP_IN_MPS
+    if limiter_reason in ("boundary_clearance", "geometry_wait", "fork_hold"):
+      rate = CURVE_RAMP_OUT_MPS
+    max_step = rate * update_dt
+    self.automatic_output += max(-max_step, min(max_step, target - self.automatic_output))
+    if abs(self.automatic_output) < 1e-6:
+      self.automatic_output = 0.0
+    if abs(self.automatic_output - target) > 1e-6 and limiter_reason == "approved":
+      limiter_reason = "ramp_in"
+    applied = self.automatic_output
 
     self._publish(applied)
     self._publish_active_offset_status(requested, self.last_output or 0.0, source,
-                                       limiter_reason, center_stability_state, now)
+                                       limiter_reason, now)
     self._publish_correction_alert(target, source, now)
     diagnostics = self._safe_diagnostics(CS, model, controls, car_control, car_output) if self.feature_logging else {}
     if now - self.last_sample_log >= SAMPLE_LOG_PERIOD_SECONDS:
-      lane_fields = {}
-      if geometry is not None:
-        (width, path, measured_lane_center, planned_left_clearance, planned_right_clearance,
-         vehicle_left_clearance, vehicle_right_clearance, left_prob, right_prob, width_delta, near_width) = geometry
-        lane_fields = {
-          "lane_width_m": round(width, 3),
-          "near_lane_width_m": round(near_width, 3),
-          "path_y_m": round(path, 3),
-          "measured_lane_center_m": round(measured_lane_center, 3),
-          "driver_left_clearance_m": round(vehicle_left_clearance, 3),
-          "driver_right_clearance_m": round(vehicle_right_clearance, 3),
-          "planned_path_left_clearance_m": round(planned_left_clearance, 3),
-          "planned_path_right_clearance_m": round(planned_right_clearance, 3),
-          "left_lane_probability": round(left_prob, 3),
-          "right_lane_probability": round(right_prob, 3),
-          "corridor_width_delta_m": round(width_delta, 3),
-        }
-      self._log("sample", source=source, speed_ms=round(float(CS.vEgo), 3),
-                turn_direction="left" if curve_lat_accel > 0.0 else "right" if curve_lat_accel < 0.0 else "straight",
-                movement_direction="left" if applied > 0.0 else "right" if applied < 0.0 else "none",
-                curve_strength_pct=round(curve_strength, 1),
+      geometry_fields = dict(zip(("lane_width_m", "path_y_m", "lane_center_y_m", "planned_left_clearance_m",
+                                  "planned_right_clearance_m", "vehicle_left_clearance_m", "vehicle_right_clearance_m",
+                                  "left_lane_probability", "right_lane_probability", "corridor_width_delta_m",
+                                  "near_lane_width_m"), geometry, strict=True)) if geometry is not None else {}
+      self._log("sample", source=source, reference="model_path", speed_ms=round(float(CS.vEgo), 3),
+                configured_lane_position=self.lane_position_preference,
+                configured_lane_position_inches=self.lane_position_bias_inches,
+                configured_offset_inches=self.curve_offset_inches,
                 current_curve_strength_pct=round(current_curve_strength, 1),
                 predicted_curve_strength_pct=round(predicted_curve_strength, 1),
-                predicted_curve_time_s=round(predicted_curve_time, 2) if predicted_curve_time else None,
-                predictive_curve_used=use_prediction,
-                episode_id=self.curve_episode_id if source.startswith("automatic_curve") else None,
-                episode_age_s=round(now - self.curve_episode_started, 2) if self.curve_episode_started else None,
-                configured_offset_inches=self.curve_offset_inches,
-                configured_threshold_pct=self.curve_threshold_pct,
-                configured_lane_position=self.lane_position_preference,
-                configured_center_correction_inches=self.center_correction_inches,
-                adaptive_center_correction=self.adaptive_center_correction,
-                adaptive_center_limit_inches=round(center_limit_m / INCH_TO_M, 2),
-                configured_center_minimum_speed=self.center_minimum_speed,
-                configured_center_full_speed=self.center_full_speed,
-                configured_center_highway_speed=self.center_highway_speed,
-                configured_highway_center_correction_inches=self.highway_center_correction_inches,
-                configured_lane_position_inches=self.lane_position_bias_inches,
-                configured_vehicle_width_inches=self.vehicle_width_inches,
-                configured_boundary_buffer_inches=self.boundary_buffer_inches,
-                configured_poor_road_offset_inches=self.poor_road_offset_inches,
-                relaxed_geometry=self.relaxed_geometry,
-                base_offset_m=round(base_offset, 4),
-                curve_avoidance_request_m=round(curve_avoidance_request, 4),
-                lane_position_request_m=round(lane_position_request, 4),
-                model_center_error_m=round(model_center_error, 4) if model_center_error is not None else None,
-                compensated_center_error_m=round(compensated_center_error, 4)
-                if compensated_center_error is not None else None,
-                filtered_center_error_m=round(filtered_center_error, 4)
-                if filtered_center_error is not None else None,
-                center_error_deadband_inches=round(CENTER_ERROR_DEADBAND_M / INCH_TO_M, 2),
-                center_stability_state=center_stability_state,
-                center_reversal_direction=self.center_reversal_direction,
-                center_correction_m=round(center_correction, 4),
-                nudge_remaining_seconds=round(max(0.0, self.nudge_until - now), 1) if self.nudge_direction else None,
-                requested_offset_m=round(requested, 4),
-                movement_clearance_m=round(movement_clearance, 4) if movement_clearance is not None else None,
-                reference_clearance_m=round(self.curve_reference_clearance, 4)
-                if self.curve_reference_clearance is not None else None,
-                reference_state=reference_state,
-                fork_hold=self.fork_hold, fork_recovery_frames=self.fork_recovery_frames,
-                geometry_miss_count=self.curve_geometry_misses,
-                limiter_reason=limiter_reason,
-                ramp_in_inches_per_second=round(ramp_in_mps / INCH_TO_M, 1),
-                safety_capped_offset_m=round(applied, 4), safety_capped=safety_capped,
-                published_offset_m=round(self.last_output or 0.0, 4),
-                base_camera_offset_m=round(base_camera_offset, 4),
-                effective_target_offset_m=round(base_camera_offset + applied, 4),
-                geometry_status=geometry_status,
-                r1t_lane_envelope_m=round(self.vehicle_width_inches * INCH_TO_M, 4),
-                boundary_margin_m=round(self.boundary_buffer_inches * INCH_TO_M, 4),
-                approved_target_offset_m=round(target, 4), go_live=self.go_live, observe=self.observe,
-                **lane_fields, **diagnostics)
+                predictive_curve_used=use_prediction, curve_active=self.curve_active,
+                requested_offset_m=round(requested, 4), approved_target_offset_m=round(target, 4),
+                published_offset_m=round(self.last_output or 0.0, 4), safety_capped=safety_capped,
+                nudge_direction=self.nudge_direction, nudge_magnitude_inches=self.nudge_magnitude_inches,
+                nudge_held=bool(self.nudge_direction), nudge_suspended=bool(self.nudge_direction and self.curve_active),
+                limiter_reason=limiter_reason, geometry_status=geometry_status, reference_state=reference_state,
+                movement_clearance_m=movement_clearance, fork_hold=self.fork_hold,
+                ramp_in_inches_per_second=round(rate / INCH_TO_M, 1), go_live=self.go_live, observe=self.observe,
+                **geometry_fields, **diagnostics)
       self.last_sample_log = now
 
   def suppress_after_error(self, exception: Exception) -> None:

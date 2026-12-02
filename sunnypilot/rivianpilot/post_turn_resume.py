@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_left
 from enum import IntEnum
 
 from cereal import log
@@ -28,7 +29,6 @@ class PostTurnResume:
   STEERING_RATE_ACTIVE_MIN_DEG_S = 20.0
   YAW_RATE_MAX_RADS = 0.08
   PAUSE_CONFIRMATION_SECONDS = 0.5
-  HIGH_SPEED_STABLE_SECONDS = 0.5
   ROAD_EDGE_STD_MAX = 0.6
   ROAD_WIDTH_MIN_M = 2.5
   ROAD_WIDTH_MAX_M = 6.0
@@ -53,7 +53,6 @@ class PostTurnResume:
     self.faulted = False
     self.error_logged = False
     self.pause_confirmation_ticks = 0
-    self.high_speed_lane_confirmed = False
     self.active_blinker_direction = "none"
     self.last_diagnostic_sample = 0.0
     self.diagnostic_observe_until = 0.0
@@ -87,8 +86,6 @@ class PostTurnResume:
       errors.append("max_turn_speed_out_of_range")
     if not 5 <= self.min_resume_speed <= 30:
       errors.append("min_resume_speed_out_of_range")
-    if self.min_resume_speed > self.max_turn_speed:
-      errors.append("resume_speed_above_turn_speed")
     if not 1 <= self.stable_seconds <= 3:
       errors.append("stable_seconds_out_of_range")
     if not 0 <= self.resume_delay <= 5:
@@ -277,7 +274,6 @@ class PostTurnResume:
     self.live_sequence = False
     self.last_wait_reason = None
     self.pause_confirmation_ticks = 0
-    self.high_speed_lane_confirmed = False
     self.active_blinker_direction = "none"
     self.road_edge_recovery_qualified = False
     self.road_edge_grace_ticks = 0
@@ -310,7 +306,7 @@ class PostTurnResume:
       (self.observe_enabled or self.go_live) and lateral_active and self._one_blinker(CS) and
       CS.gearShifter == structs.CarState.GearShifter.drive and
       CS.vEgo <= self.max_turn_speed * self._speed_factor() and
-      not self._lane_change_in_progress(model, model_valid)
+      not self._lane_change_in_progress(model, model_valid) and self._driver_steering_active(CS)
     )
 
   @staticmethod
@@ -327,7 +323,6 @@ class PostTurnResume:
     self.countdown = 0.0
     self.last_warning_second = 0
     self.last_wait_reason = None
-    self.high_speed_lane_confirmed = False
     self._log("turn_sequence_extended", CS, previous_direction=previous_direction,
               new_direction=current_direction)
 
@@ -335,9 +330,36 @@ class PostTurnResume:
     return CS.vEgo > self.max_turn_speed * self._speed_factor()
 
   def _lane_confident(self, model: log.ModelDataV2, model_valid: bool) -> bool:
-    return bool(model_valid and len(model.laneLineProbs) >= 3 and
-                model.laneLineProbs[1] >= self.LANE_PROB_MIN and
-                model.laneLineProbs[2] >= self.LANE_PROB_MIN)
+    """Confirm current painted-lane geometry, not just a remembered probability."""
+    if not model_valid:
+      return False
+    try:
+      probs = list(model.laneLineProbs)
+      if len(probs) < 3 or not all(math.isfinite(p) and self.LANE_PROB_MIN <= p <= 1.0 for p in probs[1:3]):
+        return False
+      lines = (model.laneLines[1], model.laneLines[2], model.position)
+      geometry = []
+      for line in lines:
+        xs, ys = list(line.x), list(line.y)
+        if len(xs) < 2 or len(xs) != len(ys) or not all(math.isfinite(v) for v in xs + ys):
+          return False
+        # Recorded paths start within numerical roundoff of zero. Do not reject
+        # a valid lane for a positive 1e-11 m first coordinate.
+        if any(a >= b for a, b in zip(xs, xs[1:], strict=False)) or xs[0] > 1e-3 or xs[-1] < 20:
+          return False
+        geometry.append((xs, ys))
+      for distance in (0.0, 10.0, 20.0):
+        samples = []
+        for xs, ys in geometry:
+          i = max(1, min(len(xs) - 1, bisect_left(xs, distance)))
+          fraction = max(0.0, min(1.0, (distance - xs[i - 1]) / (xs[i] - xs[i - 1])))
+          samples.append(ys[i - 1] + fraction * (ys[i] - ys[i - 1]))
+        l, r, y = samples
+        if not 2.7 <= r - l <= 4.8 or not l + 0.5 < y < r - 0.5:
+          return False
+      return True
+    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+      return False
 
   def _road_edges_confident(self, model: log.ModelDataV2, model_valid: bool) -> bool:
     """Require two reliable road edges and a plausible model path between them."""
@@ -398,20 +420,20 @@ class PostTurnResume:
     self.last_road_edge_diagnostics["edge_reject_reason"] = "none"
     return True
 
-  def _recovery_path(self, model: log.ModelDataV2, model_valid: bool, high_speed_escape: bool) -> str | None:
+  def _recovery_path(self, model: log.ModelDataV2, model_valid: bool, above_turn_speed: bool) -> str | None:
     if self._lane_confident(model, model_valid):
       self.road_edge_recovery_qualified = False
       self.road_edge_grace_ticks = 0
       return "lane_lines"
-    if high_speed_escape:
+    if above_turn_speed:
       self.road_edge_recovery_qualified = False
       self.road_edge_grace_ticks = 0
-    if self.relaxed_road_edges and not high_speed_escape:
+    if self.relaxed_road_edges and not above_turn_speed:
       if self._road_edges_confident(model, model_valid):
         if self.road_edge_recovery_qualified:
           self.road_edge_grace_ticks = max(1, round(self.ROAD_EDGE_DROPOUT_GRACE_SECONDS / DT_CTRL))
         return "road_edges"
-      if self.road_edge_recovery_qualified and self.road_edge_grace_ticks > 0:
+      if model_valid and self.road_edge_recovery_qualified and self.road_edge_grace_ticks > 0:
         self.road_edge_grace_ticks -= 1
         return "road_edges_grace"
     return None
@@ -448,27 +470,25 @@ class PostTurnResume:
     return False
 
   def _settled_reason(self, CS: structs.CarState) -> str | None:
-    if self._one_blinker(CS):
+    if CS.leftBlinker or CS.rightBlinker:
       return "blinker_active"
     if CS.gearShifter != structs.CarState.GearShifter.drive:
       return "not_in_drive"
-    if CS.vEgo < self.min_resume_speed * self._speed_factor():
+    if not math.isfinite(CS.vEgo) or CS.vEgo < self.min_resume_speed * self._speed_factor():
       return "below_resume_speed"
     if self._driver_steering_active(CS):
       return "driver_steering"
-    if abs(CS.steeringAngleDeg) > self.STEERING_ANGLE_MAX_DEG:
+    if self._finite_abs(CS.steeringAngleDeg) > self.STEERING_ANGLE_MAX_DEG:
       return "steering_not_straight"
-    if abs(CS.yawRate) > self.YAW_RATE_MAX_RADS:
+    if self._finite_abs(CS.yawRate) > self.YAW_RATE_MAX_RADS:
       return "yaw_not_settled"
     return None
 
   def _stable_reason(self, CS: structs.CarState, model: log.ModelDataV2, model_valid: bool,
-                     high_speed_escape: bool = False, recovery_path: str | None = None) -> str | None:
+                     recovery_path: str | None = None) -> str | None:
     settled_reason = self._settled_reason(CS)
     if settled_reason is not None:
       return settled_reason
-    if high_speed_escape and self.high_speed_lane_confirmed:
-      return None
     if not model_valid:
       return "model_unavailable"
     if recovery_path is None:
@@ -533,14 +553,9 @@ class PostTurnResume:
       return PostTurnAction.waiting, None
     self.pause_confirmation_ticks = 0
 
-    high_speed_escape = self._above_turn_speed(CS)
-    if high_speed_escape and not self.high_speed_lane_confirmed and self._settled_reason(CS) is None and \
-       self._lane_confident(model, model_valid):
-      self.high_speed_lane_confirmed = True
-      self._log("lane_confidence_latched", CS, lane_probability_left=round(model.laneLineProbs[1], 3),
-                lane_probability_right=round(model.laneLineProbs[2], 3))
-    recovery_path = self._recovery_path(model, model_valid, high_speed_escape)
-    reason = self._stable_reason(CS, model, model_valid, high_speed_escape, recovery_path)
+    above_turn_speed = self._above_turn_speed(CS)
+    recovery_path = self._recovery_path(model, model_valid, above_turn_speed)
+    reason = self._stable_reason(CS, model, model_valid, recovery_path)
     if reason is not None:
       if reason != self.last_wait_reason:
         edge_diagnostics = self.last_road_edge_diagnostics if reason == "lane_not_stable" else {}
@@ -554,7 +569,7 @@ class PostTurnResume:
       return PostTurnAction.waiting, None
 
     self.last_wait_reason = None
-    required_stable_seconds = self.HIGH_SPEED_STABLE_SECONDS if high_speed_escape else self.stable_seconds
+    required_stable_seconds = self.stable_seconds
     required_stable_ticks = max(1, round(required_stable_seconds / DT_CTRL))
     if self.stable_ticks < required_stable_ticks:
       self.stable_ticks += 1
@@ -563,7 +578,7 @@ class PostTurnResume:
           self.road_edge_recovery_qualified = True
           self.road_edge_grace_ticks = max(1, round(self.ROAD_EDGE_DROPOUT_GRACE_SECONDS / DT_CTRL))
         self._log("lane_stable", CS, stable_seconds=required_stable_seconds,
-                  resume_path="above_turn_speed" if high_speed_escape else recovery_path)
+                  resume_path=recovery_path)
       return PostTurnAction.waiting, None
 
     if not self.live_sequence:
@@ -573,7 +588,7 @@ class PostTurnResume:
 
     if self.resume_delay == 0:
       self._log("resumed", CS, stable_seconds=required_stable_seconds, configured_delay=0,
-                resume_path="above_turn_speed" if high_speed_escape else recovery_path)
+                resume_path=recovery_path)
       return PostTurnAction.resume, None
 
     if self.countdown <= 0.0:
@@ -593,5 +608,5 @@ class PostTurnResume:
       return PostTurnAction.waiting, warning
 
     self._log("resumed", CS, stable_seconds=required_stable_seconds, configured_delay=self.resume_delay,
-              resume_path="above_turn_speed" if high_speed_escape else recovery_path)
+              resume_path=recovery_path)
     return PostTurnAction.resume, warning
