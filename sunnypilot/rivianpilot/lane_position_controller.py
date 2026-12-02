@@ -7,6 +7,7 @@ from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.rivianpilot.offset_smoother import OffsetSmoother
 
 
 def memory_params() -> Params:
@@ -117,6 +118,8 @@ class LanePositionController:
     self.predicted_curve_stable_frames = 0
     self.automatic_request_direction = 0
     self.automatic_output = 0.0
+    self.offset_smoother = OffsetSmoother()
+    self.last_recovery_model_frame = None
     self.lane_change_suppressed = False
     self.lane_change_blinker_until = 0.0
     self.lane_change_recovery_since = 0.0
@@ -151,6 +154,12 @@ class LanePositionController:
     except (KeyError, TypeError, ValueError, OverflowError):
       return default
 
+  def _bounded_float_param(self, key: str, default: float, minimum: float, maximum: float) -> float:
+    try:
+      return max(minimum, min(maximum, self._finite(self.params.get(key, return_default=True))))
+    except (KeyError, TypeError, ValueError, OverflowError):
+      return default
+
   def get_params(self) -> None:
     self.observe = self._bool_param("RivianPilotLanePositionObserve", False)
     self.go_live = self._bool_param("RivianPilotLanePositionGoLive", False)
@@ -171,6 +180,11 @@ class LanePositionController:
     self.nudge_offset_inches = min(self.nudge_offset_inches, self.nudge_max_inches)
     self.nudge_torque_threshold = self._bounded_int_param("RivianPilotNudgeTorqueThresholdTenths", 7, 5, 15) / 10.0
     self.active_offset_display = self._bool_param("RivianPilotActiveOffsetDisplay", True)
+    self.auto_offset_display = self._bool_param("RivianPilotAutoOffsetDisplay", True)
+    self.speed_based_offset = self._bool_param("RivianPilotSpeedBasedOffset", False)
+    self.offset_city_rate = self._bounded_float_param("RivianPilotOffsetCityRate", 1.5, 0.25, 2.0)
+    self.offset_highway_rate = self._bounded_float_param("RivianPilotOffsetHighwayRate", 1.0, 0.25, 2.0)
+    self.offset_ramp_time = self._bounded_float_param("RivianPilotOffsetRampTime", 1.0, 0.5, 2.0)
     self.correction_alert_enabled = self._bool_param("RivianPilotLaneCorrectionAlert", False)
     self.vehicle_width_inches = self._bounded_int_param("RivianPilotVehicleWidthInches", DEFAULT_R1T_WIDTH_INCHES, 78, 86)
     self.boundary_buffer_inches = self._bounded_int_param("RivianPilotBoundaryBufferInches", DEFAULT_BOUNDARY_BUFFER_INCHES, 3, 12)
@@ -182,6 +196,10 @@ class LanePositionController:
     return POSITION_RAMP_LOW_SPEED_IN_MPS + blend * (
       POSITION_RAMP_HIGH_SPEED_IN_MPS - POSITION_RAMP_LOW_SPEED_IN_MPS
     )
+
+  def _configured_position_rate(self, speed_ms: float) -> float:
+    blend = max(0.0, min(1.0, (speed_ms * CV.MS_TO_MPH - 25.0) / 30.0))
+    return (self.offset_city_rate + blend * (self.offset_highway_rate - self.offset_city_rate)) * INCH_TO_M
 
   @staticmethod
   def _native_lane_change_active(model) -> bool:
@@ -213,6 +231,7 @@ class LanePositionController:
     self.curve_direction = 0
     self.automatic_request_direction = 0
     self.automatic_output = 0.0
+    self.offset_smoother.reset(0.0)
 
   def _update_lane_change_handoff(self, update_dt: float, now: float) -> None:
     max_step = LANE_CHANGE_HANDOFF_MPS * update_dt
@@ -272,6 +291,15 @@ class LanePositionController:
     if not self.active_offset_display or not self.go_live:
       self._clear_active_offset_status()
       return
+    if not self.auto_offset_display and source != "manual_nudge":
+      if self.nudge_direction and self.nudge_magnitude_inches:
+        direction = "Left" if self.nudge_direction > 0 else "Right"
+        # The manual request is held, not currently applied by the curve mode.
+        self._write_active_offset_status(f"Manual Nudge • {direction} {self.nudge_magnitude_inches} in held",
+                                         "Suspended during curve", now)
+      else:
+        self._clear_active_offset_status()
+      return
     requested_inches = abs(requested_m) / INCH_TO_M
     applied_inches = abs(applied_m) / INCH_TO_M
     # Ignore sub-quarter-inch noise. A meaningful blocked request remains
@@ -282,6 +310,8 @@ class LanePositionController:
     direction_value = applied_m if applied_inches >= 0.25 else requested_m
     direction = "Left" if direction_value > 0.0 else "Right"
     source_label = self._offset_source_label(source)
+    if source.startswith("automatic_curve") or (source != "manual_nudge" and limiter_reason == "ramp_in"):
+      source_label = f"Auto {source_label}"
     if applied_inches >= 0.25:
       title = f"{source_label} • {direction} {applied_inches:.1f} in"
     else:
@@ -294,6 +324,9 @@ class LanePositionController:
                 f"Nudge saved: {direction} {self.nudge_magnitude_inches} in")
     if limiter and requested_inches >= applied_inches + 0.25:
       detail = f"{limiter} • requested {requested_inches:.1f} in"
+    self._write_active_offset_status(title, detail, now)
+
+  def _write_active_offset_status(self, title: str, detail: str, now: float) -> None:
     status = (title, detail)
     try:
       self.active_offset_status_cleared = False
@@ -355,7 +388,10 @@ class LanePositionController:
       output = self._finite(offset_m) if self.go_live and not self.faulted else 0.0
       if abs(output) > MAX_AUTOMATIC_OFFSET_M:
         raise ValueError("custom offset exceeds R1T limit")
-      if self.last_output is None or abs(output - self.last_output) >= 0.001:
+      # Slow optional rates need smaller writes to avoid accumulating several
+      # updates into one visible step. The consumer still filters the transform.
+      publish_threshold = 0.00005 if self.speed_based_offset else 0.001
+      if self.last_output is None or abs(output - self.last_output) >= publish_threshold:
         self.params.put("RivianPilotDynamicCameraOffset", float(round(output, 4)), block=False)
         self.last_output = output
       now = time.monotonic()
@@ -553,6 +589,8 @@ class LanePositionController:
     self.automatic_request_direction = 0
     self.automatic_output = 0.0
     self.lane_change_suppressed = False
+    self.offset_smoother.reset(0.0)
+    self.last_recovery_model_frame = None
     self.lane_change_blinker_until = 0.0
     self.lane_change_recovery_since = 0.0
     self.lane_change_handoff_output = 0.0
@@ -562,7 +600,8 @@ class LanePositionController:
       self._log("reset", reason=reason)
 
   def update(self, CS: structs.CarState, lat_active: bool, model, controls, car_control=None,
-             car_output=None, now: float | None = None) -> None:
+             car_output=None, now: float | None = None, *, model_valid: bool = True,
+             model_frame: int | None = None) -> None:
     now = time.monotonic() if now is None else now
     if now - self.last_param_read >= PARAM_REFRESH_SECONDS:
       previous_go_live = self.go_live
@@ -600,6 +639,15 @@ class LanePositionController:
       self._update_lane_change_handoff(update_dt, now)
       return
     if self.lane_change_suppressed:
+      if update_dt > 0.25:
+        self.lane_change_recovery_since = 0.0
+      geometry, _ = self._sample_geometry_if_authoritative(model, SAMPLE_DISTANCE_M) if model_valid else (None, "invalid")
+      fresh_frame = model_frame is None or model_frame != self.last_recovery_model_frame
+      self.last_recovery_model_frame = model_frame
+      if geometry is None or not fresh_frame or CS.steeringPressed:
+        self.lane_change_recovery_since = 0.0
+        self._update_lane_change_handoff(update_dt, now)
+        return
       if self.lane_change_recovery_since == 0.0:
         self.lane_change_recovery_since = now
       if now - self.lane_change_recovery_since < LANE_CHANGE_RECOVERY_SECONDS:
@@ -631,6 +679,7 @@ class LanePositionController:
       self.curve_reference_clearance = None
       self.automatic_request_direction = 0
       self.automatic_output = 0.0
+      self.offset_smoother.reset(0.0)
       self._clear_nudge_timer()
       self._publish(0.0)
       return
@@ -795,7 +844,14 @@ class LanePositionController:
     if limiter_reason in ("boundary_clearance", "geometry_wait", "fork_hold"):
       rate = CURVE_RAMP_OUT_MPS
     max_step = rate * update_dt
-    self.automatic_output += max(-max_step, min(max_step, target - self.automatic_output))
+    smooth_position = self.speed_based_offset and not self.curve_active and limiter_reason not in (
+      "boundary_clearance", "geometry_wait", "fork_hold")
+    if smooth_position:
+      rate = self._configured_position_rate(max(self._finite(CS.vEgo), 0.0))
+      self.automatic_output = self.offset_smoother.update(target, update_dt, rate, self.offset_ramp_time)
+    else:
+      self.automatic_output += max(-max_step, min(max_step, target - self.automatic_output))
+      self.offset_smoother.reset(self.automatic_output)
     if abs(self.automatic_output) < 1e-6:
       self.automatic_output = 0.0
     if abs(self.automatic_output - target) > 1e-6 and limiter_reason == "approved":
@@ -826,6 +882,9 @@ class LanePositionController:
                 limiter_reason=limiter_reason, geometry_status=geometry_status, reference_state=reference_state,
                 movement_clearance_m=movement_clearance, fork_hold=self.fork_hold,
                 ramp_in_inches_per_second=round(rate / INCH_TO_M, 1), go_live=self.go_live, observe=self.observe,
+                speed_based_offset=self.speed_based_offset,
+                offset_city_rate=self.offset_city_rate, offset_highway_rate=self.offset_highway_rate,
+                offset_ramp_time=self.offset_ramp_time,
                 **geometry_fields, **diagnostics)
       self.last_sample_log = now
 

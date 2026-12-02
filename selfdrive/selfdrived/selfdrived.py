@@ -536,6 +536,8 @@ class SelfdriveD(CruiseHelper):
         self.lane_position_controller.update(
           CS, self.sm['carControl'].latActive, self.sm['modelV2'], self.sm['controlsState'],
           self.sm['carControl'], self.sm['carOutput'],
+          model_valid=self.sm.all_checks(['modelV2']) and self.sm.recv_frame['modelV2'] > 0,
+          model_frame=self.sm.recv_frame['modelV2'],
         )
       except Exception as e:
         self.lane_position_controller.suppress_after_error(e)

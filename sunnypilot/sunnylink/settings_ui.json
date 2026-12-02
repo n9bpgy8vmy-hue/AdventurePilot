@@ -130,9 +130,104 @@
                   "equals": true
                 }
               ]
+            },
+            {
+              "key": "RivianPilotAutoOffsetDisplay",
+              "widget": "toggle",
+              "title": "Show Automatic Offset Status",
+              "description": "Show automatic position and curve status. Turning this off hides those labels without disabling adjustments. Manual nudge status remains visible when Show Position Status is on. Safety warnings are unaffected.",
+              "visibility": [
+                {
+                  "type": "capability",
+                  "field": "brand",
+                  "equals": "rivian"
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "param",
+                  "key": "RivianPilotActiveOffsetDisplay",
+                  "equals": true
+                }
+              ]
+            },
+            {
+              "key": "RivianPilotSpeedBasedOffset",
+              "widget": "toggle",
+              "title": "Smooth Speed-Based Adjustment",
+              "description": "Optional gradual adjustment for Left/Right preferences and manual nudges. Uses the city rate at 25 mph (40 km/h) or below, smoothly blending to the highway rate at 55 mph (89 km/h) or above. Off retains existing adjustment behavior. Curve offsets, lane-change handoff, driver override, and boundary protection keep their separate handling.",
+              "visibility": [
+                {
+                  "type": "capability",
+                  "field": "brand",
+                  "equals": "rivian"
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                }
+              ]
             }
           ],
           "sub_panels": [
+            {
+              "id": "rivianpilot_adjustment_speed",
+              "label": "Adjustment Speed",
+              "trigger_key": "RivianPilotSpeedBasedOffset",
+              "trigger_condition": {
+                "type": "param",
+                "key": "RivianPilotSpeedBasedOffset",
+                "equals": true
+              },
+              "items": [
+                {
+                  "key": "RivianPilotOffsetCityRate",
+                  "widget": "option",
+                  "title": "City Adjustment Rate",
+                  "description": "Maximum added offset-request change at 25 mph (40 km/h) or below. This is not a guaranteed physical movement rate. Initial test recommendation is 1.5 inches/sec.",
+                  "min": 0.25,
+                  "max": 2.0,
+                  "step": 0.25,
+                  "unit": "inches/sec",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
+                },
+                {
+                  "key": "RivianPilotOffsetHighwayRate",
+                  "widget": "option",
+                  "title": "Highway Adjustment Rate",
+                  "description": "Maximum added offset-request change at 55 mph (89 km/h) or above. Initial test recommendation is 1.0 inch/sec.",
+                  "min": 0.25,
+                  "max": 2.0,
+                  "step": 0.25,
+                  "unit": "inches/sec",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
+                },
+                {
+                  "key": "RivianPilotOffsetRampTime",
+                  "widget": "option",
+                  "title": "Adjustment Ramp Time",
+                  "description": "Larger values soften starts and the final approach. This controls the rate ramp and settling behavior, not the total time to reach an offset. Initial test recommendation is 1 second.",
+                  "min": 0.5,
+                  "max": 2.0,
+                  "step": 0.5,
+                  "unit": "seconds",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
+                }
+              ]
+            },
             {
               "id": "rivianpilot_lane_position_advanced",
               "label": "Advanced: Lane Position",

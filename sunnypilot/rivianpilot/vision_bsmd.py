@@ -737,6 +737,7 @@ class VisionBSMDaemon:
 
 
 def main() -> None:
+  cloudlog.bind(daemon="rivian_vision_bsmd")
   if not PC:
     try:
       os.nice(15)

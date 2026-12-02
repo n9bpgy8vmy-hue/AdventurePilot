@@ -1,4 +1,4 @@
-"""Compact Rivian lane-position picker, with exclusive tap/drag ownership."""
+"""Rivian lane-position picker with large targets and exclusive tap ownership."""
 import math
 import time
 
@@ -10,7 +10,7 @@ from openpilot.system.ui.lib.application import gui_app, MouseEvent
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import gui_label
 
-OPTIONS = ((2, "Left"), (0, "Default"), (3, "Right"))
+OPTIONS = ((0, "DEFAULT"), (2, "LEFT"), (3, "RIGHT"))
 PARAM = "RivianPilotLanePositionPreference"
 
 
@@ -20,7 +20,6 @@ class LanePositionSelector(Widget):
     self.params = params
     self.selected = 0
     self.go_live = False
-    self.expanded = False
     self.available = False
     self.captured = False
     self.consumed = False
@@ -28,7 +27,6 @@ class LanePositionSelector(Widget):
     self._press_option = None
     self._press_pos = None
     self._last_read = -1.0
-    self._open_until = 0.0
     self._error_until = 0.0
     self._pending_value = None
     self._save_deadline = 0.0
@@ -44,20 +42,14 @@ class LanePositionSelector(Widget):
   def set_available(self, available):
     self.available = available
     if not available:
-      self.expanded = False
       # Own the rest of an interrupted gesture, but never select on release.
       self._cancelled = True
 
-  def _button_rect(self, index=0):
-    width = 84 if self.expanded else 144
-    total = len(OPTIONS) * width + (len(OPTIONS) - 1) * 4 if self.expanded else width
-    return rl.Rectangle(self.rect.x + self.rect.width - total - 28 + index * (width + 4), self.rect.y + 28, width, 44)
+  def _button_rect(self):
+    return rl.Rectangle(self.rect.x + self.rect.width - 196 - 28, self.rect.y + 28, 196, 72)
 
   def _option_at(self, pos):
-    for i in range(len(OPTIONS) if self.expanded else 1):
-      if rl.check_collision_point_rec(pos, self._button_rect(i)):
-        return i
-    return None
+    return 0 if rl.check_collision_point_rec(pos, self._button_rect()) else None
 
   def blocks_navigation(self):
     # The scroller runs before children. Claim a new press from the previous
@@ -83,8 +75,6 @@ class LanePositionSelector(Widget):
         elif now >= self._save_deadline:
           self._pending_value = None
           self._error_until = now + 3.0
-    if self.expanded and not self.captured and now >= self._open_until:
-      self.expanded = False
 
   def _process_mouse_events(self):
     for event in gui_app.mouse_events:
@@ -105,42 +95,40 @@ class LanePositionSelector(Widget):
     self.consumed = True
     if not self.available or not self._touch_valid():
       self._cancelled = True
-    if math.hypot(event.pos.x - self._press_pos.x, event.pos.y - self._press_pos.y) > 10:
+    # Allow slight finger movement within the same button; intentional drags
+    # still cancel and releasing outside the button never changes preference.
+    if math.hypot(event.pos.x - self._press_pos.x, event.pos.y - self._press_pos.y) > 20:
       self._cancelled = True
     if event.left_released:
       if not self._cancelled and self._option_at(event.pos) == self._press_option:
-        if not self.expanded:
-          self.expanded = True
-          self._open_until = time.monotonic() + 6.0
-        else:
-          value = OPTIONS[self._press_option][0]
-          try:
-            # User-triggered write only. Do not implicitly enable Go Live,
-            # change the bias magnitude, or touch BSM settings.
-            self.params.put(PARAM, value, block=False)
-            self._pending_value = value
-            self._save_deadline = time.monotonic() + 3.0
-            self._last_read = time.monotonic() - 1.0
-          except Exception:
-            self._pending_value = None
-            self._error_until = time.monotonic() + 3.0
-            cloudlog.exception("Rivian lane preference could not be saved")
-          self.expanded = False
+        current = self._pending_value if self._pending_value is not None else self.selected
+        values = [value for value, _ in OPTIONS]
+        value = values[(values.index(current) + 1) % len(values)]
+        try:
+          # Cycle from the latest request so rapid taps advance once each.
+          # Only preference changes; offset magnitude and enablement stay intact.
+          self.params.put(PARAM, value, block=False)
+          self._pending_value = value
+          self._save_deadline = time.monotonic() + 3.0
+          self._last_read = time.monotonic() - 1.0
+          self._error_until = 0.0
+        except Exception:
+          self._pending_value = None
+          self._error_until = time.monotonic() + 3.0
+          cloudlog.exception("Rivian lane preference could not be saved")
       self.captured = False
 
   def _render(self, _):
     if not self.available:
       return
-    labels = OPTIONS if self.expanded else ((self.selected, "Lane: " + dict(OPTIONS)[self.selected]),)
-    for i, (value, label) in enumerate(labels):
-      rect = self._button_rect(i)
-      active = self.expanded and value == self.selected
-      color = rl.Color(28, 108, 170, 245) if active else rl.Color(25, 29, 35, 235)
-      rl.draw_rectangle_rounded(rect, 0.3, 8, color)
-      if not self.expanded and self._pending_value is not None:
-        label = "Saving..."
-      if time.monotonic() < self._error_until:
-        label = "Not saved"
-      gui_label(rect, label, font_size=20, color=rl.WHITE,
-                alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER,
-                alignment_vertical=rl.GuiTextAlignmentVertical.TEXT_ALIGN_MIDDLE)
+    value = self._pending_value if self._pending_value is not None else self.selected
+    label = dict(OPTIONS)[value]
+    # Amber means requested; blue means the saved preference was read back.
+    color = rl.Color(140, 95, 25, 245) if self._pending_value is not None else rl.Color(28, 108, 170, 245)
+    rect = self._button_rect()
+    rl.draw_rectangle_rounded(rect, 0.3, 8, color)
+    if time.monotonic() < self._error_until:
+      label = "NOT SAVED"
+    gui_label(rect, label, font_size=28, color=rl.WHITE,
+              alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER,
+              alignment_vertical=rl.GuiTextAlignmentVertical.TEXT_ALIGN_MIDDLE)
