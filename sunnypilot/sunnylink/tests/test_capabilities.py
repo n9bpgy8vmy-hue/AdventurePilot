@@ -18,6 +18,7 @@ from openpilot.sunnypilot.sunnylink.capabilities import (
   CAPABILITY_DEFAULTS,
   CAPABILITY_FIELDS,
   CAPABILITY_LABELS,
+  CAR_CAPABILITY_FIELDS,
   PROTOCOL_VERSION,
   generate_capabilities,
 )
@@ -78,6 +79,11 @@ class TestOpaquePerBrandFlags:
 
 
 class TestCapabilitiesShape:
+  def test_car_fields_are_capabilities(self):
+    assert set(CAR_CAPABILITY_FIELDS) <= set(CAPABILITY_FIELDS)
+    assert "enable_bsm" in CAR_CAPABILITY_FIELDS
+    assert "device_type" not in CAR_CAPABILITY_FIELDS
+
   def test_all_fields_present(self, caps):
     for field in CAPABILITY_FIELDS:
       assert field in caps, f"capabilities missing {field}"

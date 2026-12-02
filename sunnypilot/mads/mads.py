@@ -174,7 +174,7 @@ class ModularAssistiveDrivingSystem:
       return
 
     try:
-      model_valid = self.selfdrive.sm.valid['modelV2'] and self.selfdrive.sm.recv_frame['modelV2'] > 0
+      model_valid = self.selfdrive.sm.all_checks(['modelV2']) and self.selfdrive.sm.recv_frame['modelV2'] > 0
       self.post_turn_action, warning_second = self.post_turn_resume.update(
         CS, self.selfdrive.sm['modelV2'], model_valid, self.active,
         self.selfdrive.sm['controlsState'], self.selfdrive.sm['carControl'],

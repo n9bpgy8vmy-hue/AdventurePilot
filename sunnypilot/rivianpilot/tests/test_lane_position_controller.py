@@ -28,7 +28,8 @@ def params(overrides=None):
     "RivianPilotLanePositionBiasInches": 3,
     "RivianPilotNudgeOffsetInches": 3,
     "RivianPilotNudgeTorqueThresholdTenths": 7,
-    "RivianPilotNudgeHoldSeconds": 10,
+    "RivianPilotNudgeHoldSeconds": 10,  # Legacy setting must have no effect.
+    "RivianPilotNudgeMaxInches": 10,
     "RivianPilotNudgeTimerDisplay": True,
     "RivianPilotActiveOffsetDisplay": True,
     "RivianPilotLaneCorrectionAlert": False,
@@ -202,33 +203,21 @@ def test_driver_input_immediately_publishes_zero_then_latches_nudge():
   cs.steeringPressed = False
   cs.steeringTorque = 0.0
   feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.0), now=1.2)
+  assert feature.nudge_direction == 1
+  settle(feature)
   assert feature.last_output > 0.0
 
 
-def test_manual_nudge_is_authoritative_without_lane_geometry():
-  p = params()
-  feature = LanePositionController(p)
-  cs = car_state()
-  feature.nudge_direction = 1
-  feature.nudge_until = 20.0
-  feature.update(cs, True, model(probability=0.0), SimpleNamespace(desiredCurvature=0.0), now=1.0)
-  assert feature.last_output == 3 * 0.0254
-
-  feature = LanePositionController(p)
-  feature.nudge_direction = -1
-  feature.nudge_until = 20.0
-  feature.update(cs, True, model(probability=0.0), SimpleNamespace(desiredCurvature=0.0), now=1.2)
-  assert feature.last_output == -3 * 0.0254
 
 
-def test_automatic_guard_uses_only_movement_side_clearance():
+def test_guard_checks_planned_path_as_well_as_near_body():
   p = params()
   cs = car_state()
   # Positive curvature uses positive curve-output polarity. Clearance must be
   # checked on that same physical movement side.
   feature = LanePositionController(p)
   establish_curve(feature, cs, model(lane_half_width=1.5, path_y=-0.3))
-  assert feature.last_output == 3 * 0.0254
+  assert 0 < feature.last_output < 3 * 0.0254
 
   # Future planned-path placement is diagnostic rather than a proxy for the
   # truck's current physical position.
@@ -266,86 +255,16 @@ def test_default_follows_model_on_straight_road():
   assert feature.last_output == 0.0
 
 
-def test_center_corrects_model_bias_on_straight_road():
-  feature = LanePositionController(params({
-    "RivianPilotLanePositionPreference": 1,
-    "RivianPilotCenterCorrectionInches": 4,
-  }))
-  road_model = model(path_y=10 * 0.0254)
-  controls = SimpleNamespace(desiredCurvature=0.0)
-  initial_path_y = float(road_model.position.y[0])
-  for i in range(30):
-    road_model.position.y = [initial_path_y - feature.automatic_output] * len(road_model.position.y)
-    feature.update(car_state(), True, road_model, controls, now=1.0 + i * 0.2)
-  assert abs(feature.last_output - 4 * 0.0254) < 1e-9
 
 
-def test_center_deadband_ignores_sub_inch_lane_geometry_noise():
-  feature = LanePositionController(params({
-    "RivianPilotLanePositionPreference": 1,
-    "RivianPilotCenterCorrectionInches": 5,
-  }))
-  establish_straight(feature, model(path_y=0.5 * 0.0254))
-  assert feature.filtered_center_error is not None
-  assert feature.automatic_output == 0.0
-  assert feature.last_output == 0.0
 
 
-def test_center_filter_rejects_single_frame_direction_reversal():
-  feature = LanePositionController(params({
-    "RivianPilotLanePositionPreference": 1,
-    "RivianPilotCenterCorrectionInches": 5,
-  }))
-  establish_straight(feature, model(path_y=5 * 0.0254))
-  assert feature.filtered_center_error > 0.0
-  assert feature.last_output > 0.0
-
-  # Express a five-inch opposite error after removing the path shift caused by
-  # the currently published transform. A single noisy frame must not reverse
-  # the persistent lane-position request.
-  opposite = model(path_y=(-5 * 0.0254) - feature.automatic_output)
-  feature.update(car_state(), True, opposite, SimpleNamespace(desiredCurvature=0.0), now=4.0)
-  assert feature.filtered_center_error > 0.0
-  assert feature.last_output >= 0.0
 
 
-def test_adaptive_center_limit_ramps_down_at_highway_speed():
-  feature = LanePositionController(params({
-    "RivianPilotAdaptiveCenterCorrection": True,
-    "RivianPilotCenterCorrectionInches": 10,
-    "RivianPilotHighwayCenterCorrectionInches": 3,
-  }))
-  assert feature._adaptive_center_limit_m(0.0) == 10 * 0.0254
-  assert feature._adaptive_center_limit_m(10 * 0.44704) == 10 * 0.0254
-  assert abs(feature._adaptive_center_limit_m(30 * 0.44704) - 10 * 0.0254) < 1e-9
-  assert abs(feature._adaptive_center_limit_m(55 * 0.44704) - 3 * 0.0254) < 1e-9
 
 
-def test_center_direction_reversal_requires_stability_and_zero_crossing():
-  feature = LanePositionController(params({"RivianPilotLanePositionPreference": 1}))
-  correction, state = feature._stable_center_correction(0.1, 1.0)
-  assert correction > 0.0 and state == "stable"
-  feature.automatic_output = 0.1
-  correction, state = feature._stable_center_correction(-0.1, 1.2)
-  assert correction == 0.0 and state == "reversal_wait"
-  correction, state = feature._stable_center_correction(-0.1, 3.0)
-  assert correction == 0.0 and state == "reversal_zero_crossing"
-  feature.automatic_output = 0.0
-  correction, state = feature._stable_center_correction(-0.1, 3.2)
-  assert correction < 0.0 and state == "reversal_accepted"
 
 
-def test_nudge_countdown_is_published_without_chime_or_control_dependency():
-  persistent = params()
-  memory = MagicMock()
-  feature = LanePositionController(persistent, memory)
-  feature.nudge_direction = 1
-  feature.nudge_started_at = 1.0
-  feature.nudge_until = 11.0
-  feature._publish_nudge_timer(1.2)
-  memory.put.assert_any_call("RivianPilotNudgeTimerDirection", "left")
-  memory.put.assert_any_call("RivianPilotNudgeTimerRemaining", 10)
-  memory.put.assert_any_call("RivianPilotNudgeTimerHeartbeat", 1.2)
 
 
 def test_active_offset_display_reports_applied_direction_and_limiter():
@@ -354,7 +273,7 @@ def test_active_offset_display_reports_applied_direction_and_limiter():
   feature = LanePositionController(persistent, memory)
 
   feature._publish_active_offset_status(-6 * 0.0254, -3.5 * 0.0254, "automatic_curve_referenced",
-                                        "boundary_clearance", "curve_priority", 2.0)
+                                        "boundary_clearance", 2.0)
 
   memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Curve Offset • Right 3.5 in")
   memory.put.assert_any_call("RivianPilotActiveOffsetDetail", "Boundary limited • requested 6.0 in")
@@ -367,7 +286,7 @@ def test_active_offset_display_reports_blocked_geometry_without_changing_control
   feature = LanePositionController(persistent, memory)
 
   feature._publish_active_offset_status(4 * 0.0254, 0.0, "lane_position_fork_hold",
-                                        "fork_hold", "stable", 3.0)
+                                        "fork_hold", 3.0)
 
   memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Lane Position • Left blocked")
   memory.put.assert_any_call("RivianPilotActiveOffsetDetail", "Fork detected • requested 4.0 in")
@@ -379,61 +298,22 @@ def test_active_offset_display_failure_is_suppressed():
   memory.put.side_effect = RuntimeError("display unavailable")
   feature = LanePositionController(persistent, memory)
 
-  feature._publish_active_offset_status(3 * 0.0254, 2 * 0.0254, "manual_authoritative",
-                                        "inactive", "inactive", 4.0)
+  feature._publish_active_offset_status(3 * 0.0254, 2 * 0.0254, "manual_nudge",
+                                        "inactive", 4.0)
 
   assert not feature.faulted
   assert feature.last_output == 0.0
 
 
-def test_active_offset_display_preserves_manual_nudge_countdown():
-  persistent = params()
-  memory = MagicMock()
-  feature = LanePositionController(persistent, memory)
-  feature.nudge_until = 70.0
-
-  feature._publish_active_offset_status(3 * 0.0254, 3 * 0.0254, "manual_authoritative",
-                                        "inactive", "inactive", 5.0)
-
-  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Manual Nudge • Left 3.0 in")
-  memory.put.assert_any_call("RivianPilotActiveOffsetDetail", "1:05 remaining")
 
 
-def test_center_correction_plus_bias_can_reach_fifteen_inches():
-  feature = LanePositionController(params({
-    "RivianPilotLanePositionPreference": 2,
-    "RivianPilotCenterCorrectionInches": 10,
-    "RivianPilotLanePositionBiasInches": 5,
-  }))
-  cs = car_state()
-  road_model = model(path_y=10 * 0.0254)
-  controls = SimpleNamespace(desiredCurvature=0.0)
-  initial_path_y = float(road_model.position.y[0])
-  for i in range(40):
-    road_model.position.y = [initial_path_y - feature.automatic_output] * len(road_model.position.y)
-    feature.update(cs, True, road_model, controls, now=1.0 + i * 0.2)
-  assert abs(feature.last_output - 15 * 0.0254) < 1e-9
 
 
-def test_combined_lane_position_request_is_capped_at_fifteen_inches():
-  feature = LanePositionController(params({
-    "RivianPilotLanePositionPreference": 2,
-    "RivianPilotCenterCorrectionInches": 10,
-    "RivianPilotLanePositionBiasInches": 10,
-  }))
-  cs = car_state()
-  road_model = model(path_y=10 * 0.0254)
-  controls = SimpleNamespace(desiredCurvature=0.0)
-  initial_path_y = float(road_model.position.y[0])
-  for i in range(40):
-    road_model.position.y = [initial_path_y - feature.automatic_output] * len(road_model.position.y)
-    feature.update(cs, True, road_model, controls, now=1.0 + i * 0.2)
-  assert abs(feature.last_output - 15 * 0.0254) < 1e-9
 
 
 def test_observe_only_does_not_compensate_for_unpublished_output():
   p = params({
-    "RivianPilotLanePositionPreference": 1,
+    "RivianPilotLanePositionPreference": 2,
     "RivianPilotCenterCorrectionInches": 10,
   })
   original_get_bool = p.get_bool.side_effect
@@ -475,9 +355,9 @@ def test_enabling_go_live_resets_observed_ramp_before_publishing():
 
 
 def test_malformed_numeric_param_uses_safe_default():
-  p = params({"RivianPilotCenterCorrectionInches": "invalid"})
+  p = params({"RivianPilotNudgeOffsetInches": "invalid"})
   feature = LanePositionController(p)
-  assert feature.center_correction_inches == 5
+  assert feature.nudge_offset_inches == 5
   assert not feature.faulted
 
 
@@ -490,8 +370,8 @@ def test_left_and_right_bias_apply_on_straight_road():
     "RivianPilotLanePositionPreference": 3,
     "RivianPilotLanePositionBiasInches": 3,
   }))
-  establish_straight(left)
-  establish_straight(right)
+  settle(left)
+  settle(right)
   assert abs(left.last_output - 3 * 0.0254) < 1e-9
   assert abs(right.last_output - (-3 * 0.0254)) < 1e-9
 
@@ -509,11 +389,6 @@ def test_lane_preference_falls_back_when_geometry_is_untrusted():
   assert feature.last_output == 0.0
 
 
-def test_nudge_hold_time_supports_thirty_minutes_without_changing_nudge_logic():
-  feature = LanePositionController(params({"RivianPilotNudgeHoldSeconds": 1800}))
-  assert feature.nudge_hold_seconds == 1800
-  capped = LanePositionController(params({"RivianPilotNudgeHoldSeconds": 9999}))
-  assert capped.nudge_hold_seconds == 1800
 
 
 def test_live_bias_direction_change_revalidates_opposite_clearance():
@@ -553,24 +428,6 @@ def test_sharp_curve_uses_faster_bounded_ramp():
   assert abs(sharp.last_output) <= 5 * 0.0254
 
 
-def test_manual_nudge_cancels_and_suppresses_automatic_curve():
-  p = params()
-  feature = LanePositionController(p)
-  cs = car_state()
-  controls = establish_curve(feature, cs)
-  assert feature.last_output > 0.0
-
-  cs.steeringPressed = True
-  cs.steeringTorque = 2.0
-  feature.update(cs, True, model(), controls, now=2.6)
-  assert feature.last_output == 0.0
-  assert not feature.curve_active
-
-  cs.steeringPressed = False
-  cs.steeringTorque = 0.0
-  feature.update(cs, True, model(), controls, now=2.8)
-  assert feature.last_output == 3 * 0.0254
-  assert not feature.curve_active
 
 
 def test_nudge_uses_configured_threshold_logs_peak_and_activates_after_release():
@@ -591,33 +448,14 @@ def test_nudge_uses_configured_threshold_logs_peak_and_activates_after_release()
   cs.steeringTorque = 0.0
   feature.update(cs, True, model(), controls, now=1.6)
   assert feature.nudge_direction == 1
-  assert feature.last_output == 3 * 0.0254
-  feature._log.assert_any_call("nudge_started", direction=1, hold_seconds=10,
+  settle(feature)
+  assert feature.last_output == pytest.approx(3 * 0.0254)
+  feature._log.assert_any_call("nudge_started", direction=1,
                                magnitude_inches=3,
                                trigger_peak_torque=1.1, configured_torque_threshold=0.7,
-                               activation_after_release=True, cancellation_grace_seconds=0.5)
+                               activation_after_release=True, persistent=True)
 
 
-def test_nudge_grace_preserves_latch_but_never_fights_driver_input():
-  feature = LanePositionController(params())
-  cs = car_state()
-  controls = SimpleNamespace(desiredCurvature=0.0)
-  cs.steeringPressed = True
-  cs.steeringTorque = 1.0
-  feature.update(cs, True, model(), controls, now=1.0)
-  cs.steeringPressed = False
-  cs.steeringTorque = 0.0
-  feature.update(cs, True, model(), controls, now=1.2)
-  assert feature.nudge_direction == 1
-  cs.steeringPressed = True
-  cs.steeringTorque = 0.2
-  feature.update(cs, True, model(), controls, now=1.4)
-  assert feature.last_output == 0.0
-  assert feature.nudge_direction == 1
-  cs.steeringPressed = False
-  cs.steeringTorque = 0.0
-  feature.update(cs, True, model(), controls, now=1.6)
-  assert feature.last_output == 3 * 0.0254
 
 
 def test_wide_lane_never_exceeds_configured_curve_offset():
@@ -768,6 +606,7 @@ def test_curve_hysteresis_releases_below_eighty_percent_threshold():
   assert feature.curve_active
   feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.0005), now=3.0)
   assert not feature.curve_active
+  settle(feature, curvature=0.0008)
   assert feature.last_output == 0.0
 
 
@@ -901,12 +740,13 @@ def test_native_lane_change_suppresses_all_custom_offsets_and_does_not_restore_n
   cs = car_state()
   feature.nudge_direction = 1
   feature.nudge_magnitude_inches = 5
-  feature.nudge_until = 20.0
+
   feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.0), now=1.0)
-  assert feature.last_output == 5 * 0.0254
+  settle(feature)
+  assert feature.last_output == pytest.approx(5 * 0.0254)
   lane_change_model = model()
   lane_change_model.meta = SimpleNamespace(laneChangeState=2)
-  feature.update(cs, True, lane_change_model, SimpleNamespace(desiredCurvature=0.0), now=1.2)
+  feature.update(cs, True, lane_change_model, SimpleNamespace(desiredCurvature=0.0), now=feature.last_update + 0.2)
   assert feature.lane_change_suppressed
   assert feature.nudge_direction == 0
   assert 0.0 < feature.last_output < 5 * 0.0254
@@ -938,16 +778,6 @@ def test_opposite_nudge_neutralizes_before_reversing_and_same_direction_stacks()
   assert feature.nudge_magnitude_inches == 5
 
 
-def test_first_nudge_remains_authoritative_but_increment_requires_geometry():
-  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5}))
-  cs = car_state()
-  _physical_nudge(feature, cs, 1, 1.0)
-  feature.update(cs, True, model(probability=0.0), SimpleNamespace(desiredCurvature=0.0), now=1.4)
-  assert feature.last_output == 5 * 0.0254
-  _physical_nudge(feature, cs, 1, 2.0)
-  feature.update(cs, True, model(probability=0.0), SimpleNamespace(desiredCurvature=0.0), now=2.4)
-  assert feature.nudge_magnitude_inches == 6
-  assert feature.last_output == 5 * 0.0254
 
 
 def test_runtime_failure_falls_back_to_zero_and_stops_heartbeat():
@@ -983,54 +813,8 @@ def test_params_write_failure_is_contained_by_outer_suppression():
   assert feature.last_output == 0.0
 
 
-@pytest.mark.parametrize("preference,direction", [(1, 1), (2, 1), (3, -1)])
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_deceleration_stop_and_restart_preserve_lane_target(preference, direction, adaptive):
-  feature = LanePositionController(params({
-    "RivianPilotLanePositionPreference": preference,
-    "RivianPilotAdaptiveCenterCorrection": adaptive,
-    "RivianPilotCurveOffset": False,
-  }))
-  cs = car_state()
-  cs.vEgo = 30 * 0.44704
-  controls = SimpleNamespace(desiredCurvature=0.0)
-  now = 1.0
-  error = direction * 2 * 0.0254
-  def step(speed, center_error=error, probability=0.9):
-    nonlocal now
-    cs.vEgo = speed
-    feature.update(cs, True, model(path_y=center_error - (feature.last_output or 0), probability=probability), controls, now=now)
-    now += 0.2
-  for _ in range(80):
-    step(cs.vEgo)
-  accepted = feature.last_output
-  assert abs(accepted) > 0.0254
-  for speed in [12, 10, 8, 6, 4, 2, 1, 0] + [0] * 100 + [1, 2, 4, 6, 8, 10, 12]:
-    step(speed)
-    assert feature.last_output == pytest.approx(accepted, abs=0.001)
-  # At a stop, a noisy model center must not retarget a valid lane preference.
-  for i in range(30):
-    step(0, -error if i % 2 else 2 * error)
-    assert feature.last_output == pytest.approx(accepted, abs=0.001)
-  # Holding a target never bypasses the existing geometry-loss release.
-  for _ in range(30):
-    step(0, probability=0.1)
-  assert feature.last_output == 0
-  assert feature.center_target == 0
 
 
-def test_center_reversal_completes_through_full_update_loop():
-  feature = LanePositionController(params({"RivianPilotLanePositionPreference": 1}))
-  cs = car_state()
-  controls = SimpleNamespace(desiredCurvature=0.0)
-  outputs = []
-  for i in range(200):
-    error = (5 if i < 70 else -5) * 0.0254
-    feature.update(cs, True, model(path_y=error - (feature.last_output or 0)), controls, now=1 + i * 0.2)
-    outputs.append(feature.last_output)
-  assert outputs[69] == pytest.approx(5 * 0.0254)
-  assert min(abs(v) for v in outputs[70:150]) <= 0.5 * 0.0254
-  assert outputs[-1] == pytest.approx(-5 * 0.0254)
 
 
 @pytest.mark.parametrize("direction,expected", [(1, 6), (-1, 0)])
@@ -1046,42 +830,13 @@ def test_multi_cycle_nudge_keeps_original_increment_or_cancel(direction, expecte
   cs.steeringPressed = False
   cs.steeringTorque = 0
   feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.0), now=2.8)
+  assert feature.nudge_magnitude_inches == expected
+  settle(feature)
   assert feature.last_output == pytest.approx(expected * 0.0254)
 
 
-def test_changing_preference_at_stop_clears_old_center_target():
-  p = params({"RivianPilotLanePositionPreference": 2})
-  feature = LanePositionController(p)
-  establish_straight(feature, model(path_y=4 * 0.0254))
-  assert feature.center_target > 0
-  original_get = p.get.side_effect
-  p.get.side_effect = lambda key, **kw: 3 if key == "RivianPilotLanePositionPreference" else original_get(key, **kw)
-  cs = car_state()
-  cs.vEgo = 0
-  for i in range(40):
-    feature.update(cs, True, model(path_y=-(feature.last_output or 0)), SimpleNamespace(desiredCurvature=0), now=5 + i * 0.2)
-  assert feature.center_target == 0
-  assert feature.last_output == pytest.approx(-3 * 0.0254)
-  cs.steeringPressed = True
-  feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0), now=14)
-  assert feature.last_output == 0
 
 
-@pytest.mark.parametrize("preference", [0, 1, 2, 3])
-@pytest.mark.parametrize("curvature", [0.0, 0.002, -0.002])
-@pytest.mark.parametrize("direction", [-1, 1])
-def test_expired_nudge_hands_back_without_command_reset(preference, curvature, direction):
-  feature = LanePositionController(params({"RivianPilotLanePositionPreference": preference}))
-  feature.nudge_direction = direction
-  feature.nudge_magnitude_inches = 3
-  feature.nudge_started_at = 1.0
-  feature.nudge_until = 2.0
-  controls = SimpleNamespace(desiredCurvature=curvature)
-  feature.update(car_state(), True, model(), controls, now=1.9)
-  previous = feature.last_output
-  assert previous == pytest.approx(direction * 3 * 0.0254)
-  feature.update(car_state(), True, model(path_y=-previous), controls, now=2.1)
-  assert abs(feature.last_output - previous) <= 8 * 0.0254 * 0.2 + 1e-9
 
 
 @pytest.mark.parametrize("probability", [float("nan"), float("inf"), -float("inf"), 1.1])
@@ -1093,3 +848,210 @@ def test_invalid_lane_confidence_rejects_geometry(probability, side):
   geometry, reason = feature._sample_geometry_if_authoritative(road_model, 60)
   assert geometry is None
   assert reason == "lane confidence"
+
+
+def settle(feature, cs=None, curvature=0.0, road=None, seconds=12):
+  cs = cs or car_state()
+  controls = SimpleNamespace(desiredCurvature=curvature)
+  for _ in range(int(seconds / 0.2)):
+    feature.update(cs, True, road or model(), controls, now=max(1.0, feature.last_update + 0.2))
+
+
+@pytest.mark.parametrize("preference", [0, 1])
+def test_default_and_legacy_center_never_chase_geometric_center(preference):
+  feature = LanePositionController(params({"RivianPilotLanePositionPreference": preference}))
+  for path in [-0.3, 0.3, 0.05, -0.05]:
+    settle(feature, road=model(path_y=path))
+    assert feature.last_output == 0
+    assert feature.lane_position_preference == 0
+
+
+@pytest.mark.parametrize("preference,direction", [(2, 1), (3, -1)])
+def test_model_relative_bias_does_not_cancel_or_accumulate_with_feedback(preference, direction):
+  feature = LanePositionController(params({"RivianPilotLanePositionPreference": preference,
+                                          "RivianPilotLanePositionBiasInches": 4}))
+  for i in range(250):
+    # Model output shifts as the camera transform takes effect. No center loop
+    # may feed that path shift back into the user's requested distance.
+    road = model(path_y=0.1 - (feature.last_output or 0))
+    feature.update(car_state(), True, road, SimpleNamespace(desiredCurvature=0.0), now=1 + i * 0.2)
+  assert feature.last_output == pytest.approx(direction * 4 * 0.0254)
+
+
+@pytest.mark.parametrize("preference,direction", [(0, 0), (1, 0), (2, 1), (3, -1)])
+def test_speed_changes_and_stop_noise_do_not_retarget_preference(preference, direction):
+  feature = LanePositionController(params({"RivianPilotLanePositionPreference": preference,
+    "RivianPilotAdaptiveCenterCorrection": True, "RivianPilotHighwayCenterCorrectionInches": 1}))
+  cs = car_state()
+  settle(feature, cs)
+  for speed in [35, 25, 15, 10, 5, 2, 0, 0, 0, 2, 5, 15, 35]:
+    cs.vEgo = speed
+    settle(feature, cs, road=model(path_y=0.2 if speed % 2 else -0.2), seconds=1)
+    assert feature.last_output == pytest.approx(direction * 3 * 0.0254)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_nudge_has_no_expiry_and_stops_keep_saved_distance(direction):
+  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5, "RivianPilotNudgeHoldSeconds": 5}))
+  cs = car_state()
+  _physical_nudge(feature, cs, direction, 1)
+  settle(feature, cs)
+  for now, speed in [(60, 20), (3600, 0), (7200, 0), (7201, 20)]:
+    cs.vEgo = speed
+    feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.0), now=now)
+    assert feature.nudge_direction == direction
+    assert feature.last_output == pytest.approx(direction * 5 * 0.0254)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_sustained_gesture_adds_only_one_inch_and_respects_configured_max(direction):
+  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5, "RivianPilotNudgeMaxInches": 7}))
+  cs = car_state()
+  for expected in [5, 6, 7, 7]:
+    cs.steeringPressed, cs.steeringTorque = True, float(direction)
+    settle(feature, cs, seconds=4)
+    assert feature.last_output == 0
+    cs.steeringPressed, cs.steeringTorque = False, 0.0
+    settle(feature, cs)
+    assert feature.nudge_magnitude_inches == expected
+    assert feature.last_output == pytest.approx(direction * expected * 0.0254)
+
+
+@pytest.mark.parametrize("nudge_direction,curve_direction", [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_curve_replaces_nudge_then_smoothly_restores_saved_request(nudge_direction, curve_direction):
+  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5, "RivianPilotCurveOffsetInches": 6}))
+  cs = car_state()
+  _physical_nudge(feature, cs, nudge_direction, 1)
+  settle(feature, cs)
+  assert feature.last_output == pytest.approx(nudge_direction * 5 * 0.0254)
+  settle(feature, cs, curvature=curve_direction * 0.002)
+  assert feature.last_output == pytest.approx(curve_direction * 6 * 0.0254)
+  assert feature.nudge_magnitude_inches == 5 and feature.nudge_direction == nudge_direction
+  previous = feature.last_output
+  feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.0), now=feature.last_update + 0.2)
+  assert abs(feature.last_output - previous) <= 8 * 0.0254 * 0.2 + 1e-6
+  settle(feature, cs)
+  assert feature.last_output == pytest.approx(nudge_direction * 5 * 0.0254)
+
+
+def test_curve_replaces_larger_same_side_preference_without_stacking():
+  feature = LanePositionController(params({"RivianPilotLanePositionPreference": 2,
+    "RivianPilotLanePositionBiasInches": 9, "RivianPilotCurveOffsetInches": 6}))
+  settle(feature)
+  assert feature.last_output == pytest.approx(9 * 0.0254)
+  settle(feature, curvature=0.002)
+  assert feature.last_output == pytest.approx(6 * 0.0254)
+  settle(feature)
+  assert feature.last_output == pytest.approx(9 * 0.0254)
+
+
+def test_curve_selection_is_held_at_stop_and_resumes_afterward():
+  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5, "RivianPilotCurveOffsetInches": 6}))
+  cs = car_state()
+  _physical_nudge(feature, cs, -1, 1)
+  settle(feature, cs, curvature=0.002)
+  cs.vEgo = 0
+  settle(feature, cs)
+  assert feature.last_output == pytest.approx(6 * 0.0254)
+  assert feature.nudge_direction == -1
+  cs.vEgo = 30
+  settle(feature, cs)
+  assert feature.last_output == pytest.approx(-5 * 0.0254)
+
+
+def test_nudge_replaces_preference_and_opposite_gesture_returns_to_preference():
+  feature = LanePositionController(params({"RivianPilotLanePositionPreference": 2,
+    "RivianPilotLanePositionBiasInches": 3, "RivianPilotNudgeOffsetInches": 5}))
+  cs = car_state()
+  settle(feature, cs)
+  _physical_nudge(feature, cs, 1, feature.last_update + 0.2)
+  settle(feature, cs)
+  assert feature.last_output == pytest.approx(5 * 0.0254)  # not 3 + 5
+  _physical_nudge(feature, cs, -1, feature.last_update + 0.2)
+  settle(feature, cs)
+  assert feature.nudge_direction == 0
+  assert feature.last_output == pytest.approx(3 * 0.0254)
+
+
+def test_unknown_geometry_blocks_but_does_not_forget_nudge():
+  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5}))
+  cs = car_state()
+  _physical_nudge(feature, cs, 1, 1)
+  settle(feature, cs, road=model(probability=0))
+  assert feature.last_output == 0 and feature.nudge_magnitude_inches == 5
+  settle(feature, cs)
+  assert feature.last_output == pytest.approx(5 * 0.0254)
+  settle(feature, cs, road=model(probability=0))
+  assert feature.last_output == 0 and feature.nudge_direction == 1
+
+
+def test_nudge_clearance_cap_applies_to_start_and_increment():
+  feature = LanePositionController(params({"RivianPilotNudgeOffsetInches": 5}))
+  cs = car_state()
+  _physical_nudge(feature, cs, 1, 1)
+  # Simulate two inches available before applying an offset; the near and future
+  # left boundary approach as the commanded shift takes effect.
+  for _ in range(100):
+    offset = feature.last_output or 0
+    left = -(82 / 2 + 5 + 2) * 0.0254 + offset
+    road = model()
+    road.laneLines[1].y = [left] * 4
+    road.position.y = [-offset] * 4
+    feature.update(cs, True, road, SimpleNamespace(desiredCurvature=0.0), now=feature.last_update + 0.2)
+  assert 0 < feature.last_output <= 2 * 0.0254 + 1e-6
+  assert feature.nudge_magnitude_inches == 5
+
+
+def test_disengagement_clears_nudge_and_no_expiry_does_not_cross_sessions():
+  feature = LanePositionController(params())
+  cs = car_state()
+  _physical_nudge(feature, cs, 1, 1)
+  settle(feature, cs)
+  feature.update(cs, False, model(), SimpleNamespace(desiredCurvature=0.0), now=feature.last_update + 0.2)
+  assert feature.last_output == 0 and feature.nudge_direction == 0
+  settle(feature, cs)
+  assert feature.last_output == 0
+
+
+def test_silent_held_status_replaces_countdown_and_survives_curve_priority():
+  memory = MagicMock()
+  feature = LanePositionController(params(), memory)
+  cs = car_state()
+  _physical_nudge(feature, cs, 1, 1)
+  settle(feature, cs)
+  memory.put.assert_any_call("RivianPilotActiveOffsetDetail", "Held until canceled")
+  settle(feature, cs, curvature=-0.002)
+  memory.put.assert_any_call("RivianPilotActiveOffsetDetail", "Nudge saved: Left 3 in")
+  assert all(c.args[1] == 0 for c in memory.put.call_args_list if c.args[0] == "RivianPilotNudgeTimerRemaining")
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_crossed_clearance_margin_reduces_existing_offset(direction):
+  feature = LanePositionController(params({"RivianPilotLanePositionPreference": 2 if direction > 0 else 3,
+                                          "RivianPilotLanePositionBiasInches": 5}))
+  settle(feature)
+  previous = feature.last_output
+  road = model()
+  # Body+buffer is already one inch over the selected boundary budget.
+  boundary = direction * (-(82 / 2 + 5 - 1) * 0.0254)
+  road.laneLines[1 if direction > 0 else 2].y = [boundary] * 4
+  feature.update(car_state(), True, road, SimpleNamespace(desiredCurvature=0.0), now=feature.last_update + 0.2)
+  assert abs(feature.last_output) < abs(previous)
+
+
+def test_nudge_mode_change_and_disable_clear_held_request():
+  p = params({"RivianPilotNudgeOffsetInches": 5})
+  feature = LanePositionController(p)
+  cs = car_state()
+  _physical_nudge(feature, cs, 1, 1)
+  settle(feature)
+  old_get = p.get.side_effect
+  p.get.side_effect = lambda key, **kwargs: 3 if key == "RivianPilotLanePositionPreference" else old_get(key, **kwargs)
+  settle(feature)
+  assert feature.nudge_direction == 0
+  assert feature.last_output < 0
+  _physical_nudge(feature, cs, 1, feature.last_update + 0.2)
+  old_bool = p.get_bool.side_effect
+  p.get_bool.side_effect = lambda key: False if key == "RivianPilotNudgeOffset" else old_bool(key)
+  settle(feature)
+  assert feature.nudge_direction == 0

@@ -65,6 +65,15 @@ CAPABILITY_LABELS: dict[str, str] = {
   "hyundai_alpha_long_available": "Hyundai Alpha Longitudinal available",
 }
 
+# Vehicle-derived fields can be unavailable until a car has been identified.
+# Backport of sunnypilot #2082, using this branch's enable_bsm name and fields.
+CAR_CAPABILITY_FIELDS = (
+  "has_longitudinal_control", "has_icbm", "icbm_available", "torque_allowed",
+  "brand", "pcm_cruise", "alpha_long_available", "steer_control_type",
+  "enable_bsm", "tesla_has_vehicle_bus", "has_stop_and_go", "subaru_has_sng",
+  "hyundai_alpha_long_available",
+)
+
 # Explicit defaults for non-boolean capability fields
 CAPABILITY_DEFAULTS: dict[str, bool | str | int] = {
   "brand": "",

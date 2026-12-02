@@ -54,15 +54,11 @@
               "key": "RivianPilotLanePositionPreference",
               "widget": "multiple_button",
               "title": "Preferred Position",
-              "description": "Default follows the model path. Center uses trusted lane geometry; Left and Right add the selected bias on straight roads and curves. Curve avoidance remains the higher-priority constraint.",
+              "description": "Default follows the model path. Left and Right request the selected distance from that path, limited by lane clearance. A held manual nudge replaces this preference; curve offset temporarily takes priority over both.",
               "options": [
                 {
                   "value": 0,
-                  "label": "Default"
-                },
-                {
-                  "value": 1,
-                  "label": "Center"
+                  "label": "Default \u2014 Model Path"
                 },
                 {
                   "value": 2,
@@ -92,7 +88,7 @@
               "key": "RivianPilotLanePositionBiasInches",
               "widget": "option",
               "title": "Left / Right Offset",
-              "description": "Additional Left or Right preference after center correction. Center plus bias may request up to 15 inches before boundary, fork, ramp, and defensive limits.",
+              "description": "Requested distance left or right of the model path. The distance does not change with speed. Lane clearance can limit the applied offset.",
               "min": 1,
               "max": 10,
               "step": 1,
@@ -192,168 +188,10 @@
                   ]
                 },
                 {
-                  "key": "RivianPilotCenterCorrectionInches",
-                  "widget": "option",
-                  "title": "Center Correction Limit",
-                  "description": "Maximum measured model-to-lane-center correction before adding an optional Left or Right bias.",
-                  "min": 1,
-                  "max": 10,
-                  "step": 1,
-                  "unit": "inches",
-                  "visibility": [
-                    {
-                      "type": "capability",
-                      "field": "brand",
-                      "equals": "rivian"
-                    }
-                  ],
-                  "enablement": [
-                    {
-                      "type": "not",
-                      "condition": {
-                        "type": "param",
-                        "key": "RivianPilotLanePositionPreference",
-                        "equals": 0
-                      }
-                    }
-                  ]
-                },
-                {
-                  "key": "RivianPilotAdaptiveCenterCorrection",
-                  "widget": "toggle",
-                  "title": "Speed-Adaptive Centering",
-                  "description": "Reduce measured lane-center correction at highway speed while retaining stronger low-speed centering. Curve avoidance, bias, and manual nudge are unchanged.",
-                  "visibility": [
-                    {
-                      "type": "capability",
-                      "field": "brand",
-                      "equals": "rivian"
-                    }
-                  ],
-                  "enablement": [
-                    {
-                      "type": "not",
-                      "condition": {
-                        "type": "param",
-                        "key": "RivianPilotLanePositionPreference",
-                        "equals": 0
-                      }
-                    }
-                  ]
-                },
-                {
-                  "key": "RivianPilotCenterMinimumSpeed",
-                  "widget": "option",
-                  "title": "Hold Centering Below",
-                  "description": "Hold the accepted lane-center target while slowing or stopped below this speed. Valid lane boundaries are still required; driver steering and disengagement cancel the offset.",
-                  "min": 5,
-                  "max": 45,
-                  "step": 5,
-                  "unit": {
-                    "metric": "km/h",
-                    "imperial": "mph"
-                  },
-                  "visibility": [
-                    {
-                      "type": "capability",
-                      "field": "brand",
-                      "equals": "rivian"
-                    }
-                  ],
-                  "enablement": [
-                    {
-                      "type": "not",
-                      "condition": {
-                        "type": "param",
-                        "key": "RivianPilotLanePositionPreference",
-                        "equals": 0
-                      }
-                    }
-                  ]
-                },
-                {
-                  "key": "RivianPilotCenterFullSpeed",
-                  "widget": "option",
-                  "title": "Full Centering Speed",
-                  "description": "Up to this speed, use the full Center Correction Limit. Above it, gradually reduce to the highway limit.",
-                  "min": 10,
-                  "max": 55,
-                  "step": 5,
-                  "unit": {
-                    "metric": "km/h",
-                    "imperial": "mph"
-                  },
-                  "visibility": [
-                    {
-                      "type": "capability",
-                      "field": "brand",
-                      "equals": "rivian"
-                    }
-                  ],
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RivianPilotAdaptiveCenterCorrection",
-                      "equals": true
-                    }
-                  ]
-                },
-                {
-                  "key": "RivianPilotCenterHighwaySpeed",
-                  "widget": "option",
-                  "title": "Highway Centering Speed",
-                  "description": "At and above this speed, correction is limited by Highway Center Correction.",
-                  "min": 30,
-                  "max": 85,
-                  "step": 5,
-                  "unit": {
-                    "metric": "km/h",
-                    "imperial": "mph"
-                  },
-                  "visibility": [
-                    {
-                      "type": "capability",
-                      "field": "brand",
-                      "equals": "rivian"
-                    }
-                  ],
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RivianPilotAdaptiveCenterCorrection",
-                      "equals": true
-                    }
-                  ]
-                },
-                {
-                  "key": "RivianPilotHighwayCenterCorrectionInches",
-                  "widget": "option",
-                  "title": "Highway Center Correction",
-                  "description": "Maximum measured centering correction at highway speed. Left or Right bias remains additional.",
-                  "min": 1,
-                  "max": 10,
-                  "step": 1,
-                  "unit": "inches",
-                  "visibility": [
-                    {
-                      "type": "capability",
-                      "field": "brand",
-                      "equals": "rivian"
-                    }
-                  ],
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RivianPilotAdaptiveCenterCorrection",
-                      "equals": true
-                    }
-                  ]
-                },
-                {
                   "key": "RivianPilotLanePositionRelaxed",
                   "widget": "toggle",
                   "title": "Allow Poorly Marked Roads",
-                  "description": "Without stable painted lane lines, permit at most two inches of curve offset. Leave off for strict lane-boundary behavior.",
+                  "description": "Without stable painted lane lines, permit the configured request up to three inches of curve offset. Leave off for strict lane-boundary behavior.",
                   "visibility": [
                     {
                       "type": "capability",
@@ -405,13 +243,13 @@
         },
         {
           "id": "rivianpilot_nudge",
-          "title": "Temporary Position Nudge",
+          "title": "Manual Position Nudge",
           "items": [
             {
               "key": "RivianPilotNudgeOffset",
               "widget": "toggle",
-              "title": "Enable Temporary Nudge",
-              "description": "After a deliberate steering nudge, temporarily prefer that side of the current lane.",
+              "title": "Enable Manual Nudge",
+              "description": "Hold a model-relative offset after a deliberate press-and-release nudge, without a timeout. Another same-direction gesture adds one inch; an opposite gesture cancels. Curves temporarily take priority. Using a blinker, changing lanes, disengaging, or selecting another mode clears the nudge.",
               "visibility": [
                 {
                   "type": "capability",
@@ -430,8 +268,8 @@
             {
               "key": "RivianPilotNudgeOffsetInches",
               "widget": "option",
-              "title": "Nudge Offset Distance",
-              "description": "Requested nudge offset before lane-boundary safety clamping.",
+              "title": "Starting Nudge Distance",
+              "description": "First nudge distance from the model path, not added to Left or Right preference. Limited by Maximum Nudge Distance and lane clearance.",
               "min": 2,
               "max": 10,
               "step": 1,
@@ -452,72 +290,14 @@
               ]
             },
             {
-              "key": "RivianPilotNudgeHoldSeconds",
+              "key": "RivianPilotNudgeMaxInches",
               "widget": "option",
-              "title": "Maximum Nudge Hold Time",
-              "description": "Maximum time to retain a nudge preference. Driver steering, a blinker, inactive lateral control, or expiration ends it sooner.",
-              "options": [
-                {
-                  "value": 5,
-                  "label": "5 seconds"
-                },
-                {
-                  "value": 10,
-                  "label": "10 seconds"
-                },
-                {
-                  "value": 20,
-                  "label": "20 seconds"
-                },
-                {
-                  "value": 30,
-                  "label": "30 seconds"
-                },
-                {
-                  "value": 60,
-                  "label": "1 minute"
-                },
-                {
-                  "value": 120,
-                  "label": "2 minutes"
-                },
-                {
-                  "value": 300,
-                  "label": "5 minutes"
-                },
-                {
-                  "value": 600,
-                  "label": "10 minutes"
-                },
-                {
-                  "value": 900,
-                  "label": "15 minutes"
-                },
-                {
-                  "value": 1800,
-                  "label": "30 minutes"
-                }
-              ],
-              "visibility": [
-                {
-                  "type": "capability",
-                  "field": "brand",
-                  "equals": "rivian"
-                }
-              ],
-              "enablement": [
-                {
-                  "type": "param",
-                  "key": "RivianPilotNudgeOffset",
-                  "equals": true
-                }
-              ]
-            },
-            {
-              "key": "RivianPilotNudgeTimerDisplay",
-              "widget": "toggle",
-              "title": "Show Nudge Countdown",
-              "description": "Show a small silent countdown while a manual nudge is active. Safety alerts always take priority.",
+              "title": "Maximum Nudge Distance",
+              "description": "Maximum held request after repeated one-inch increments. Also caps Starting Nudge Distance. Lane clearance can reduce the applied offset.",
+              "min": 2,
+              "max": 10,
+              "step": 1,
+              "unit": "inches",
               "visibility": [
                 {
                   "type": "capability",
@@ -537,7 +317,7 @@
           "sub_panels": [
             {
               "id": "rivianpilot_nudge_advanced",
-              "label": "Advanced: Temporary Position Nudge",
+              "label": "Advanced: Manual Position Nudge",
               "trigger_key": "RivianPilotNudgeOffset",
               "trigger_condition": {
                 "type": "capability",
@@ -643,7 +423,7 @@
               "key": "RivianPilotCurveOffsetInches",
               "widget": "option",
               "title": "Maximum Curve Offset",
-              "description": "Maximum requested curve offset before lane-boundary safety clamping.",
+              "description": "Curve request relative to the model path, limited by lane clearance. Replaces the straight-road preference or held nudge during the curve; the saved request returns smoothly afterward. Offsets are never added together.",
               "min": 1,
               "max": 10,
               "step": 1,
@@ -726,13 +506,13 @@
         {
           "id": "rivianpilot_post_turn_resume",
           "title": "Pause and Resume After Turns",
-          "description": "Pause MADS for a signaled low-speed manual turn, then require a stable detected lane and warn before resuming.",
+          "description": "Pause steering only when the driver actively steers through a signaled low-speed turn, then require speed recovery and fresh stable lane confirmation before resuming.",
           "items": [
             {
               "key": "RivianPostTurnGoLive",
               "widget": "toggle",
               "title": "Pause Steering for Low-Speed Turns",
-              "description": "On pauses steering assist for a qualifying low-speed signaled turn and resumes after the configured checks. Off disables this entire turn-pause/resume feature. The separate Low-Speed Blinker Pause switch can still pause steering. Default is off.",
+              "description": "When enabled, pauses steering assist only with deliberate driver steering during a low-speed signaled turn. A blinker alone does not pause. Resume requires the signal off, settled steering, and fresh lane confirmation. Off disables this entire turn-pause/resume feature. The separate Low-Speed Blinker Pause switch can still pause steering. Default is off.",
               "visibility": [
                 {
                   "type": "capability",
@@ -819,7 +599,7 @@
                   "key": "RivianPostTurnMaxSpeed",
                   "widget": "option",
                   "title": "Maximum Turn Pause Speed",
-                  "description": "Arm the manual-turn pause only at or below this speed.",
+                  "description": "Pause only at or below this speed when exactly one blinker is on and the driver applies deliberate steering input.",
                   "min": 10,
                   "max": 40,
                   "step": 5,
@@ -839,7 +619,7 @@
                   "key": "RivianPostTurnMinResumeSpeed",
                   "widget": "option",
                   "title": "Minimum Post-Turn Resume Speed",
-                  "description": "Keep MADS paused until the vehicle reaches at least this speed in Drive.",
+                  "description": "Keep steering paused until at least this speed in Drive. Can be above the pause threshold. Acceleration alone never bypasses lane confirmation.",
                   "min": 5,
                   "max": 30,
                   "step": 5,
@@ -859,7 +639,7 @@
                   "key": "RivianPostTurnStableSeconds",
                   "widget": "option",
                   "title": "Stable Lane Confirmation",
-                  "description": "Require the selected boundary mode and settled steering/yaw continuously for this long before warning.",
+                  "description": "Require fresh valid lane geometry and settled steering/yaw continuously for this long, at every speed. Recheck throughout the warning countdown; lost confirmation restarts the wait.",
                   "min": 1,
                   "max": 3,
                   "step": 1,
@@ -2292,7 +2072,17 @@
               "key": "TorqueBar",
               "widget": "toggle",
               "title": "Steering Arc",
-              "description": "Display steering arc on the driving screen when lateral control is enabled."
+              "description": "Display steering arc on the driving screen when lateral control is enabled.",
+              "visibility": [
+                {
+                  "type": "not",
+                  "condition": {
+                    "type": "capability",
+                    "field": "device_type",
+                    "equals": "mici"
+                  }
+                }
+              ]
             },
             {
               "key": "ShowTurnSignals",

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from opendbc.car import structs
 
 from openpilot.common.constants import CV
@@ -25,7 +27,7 @@ def make_params(mocker, observe=True, go_live=True, logging=False):
   return params
 
 
-def car_state(speed_mph=15, left=False, right=False):
+def car_state(speed_mph=15, left=False, right=False, driver_turning=None):
   CS = structs.CarState()
   CS.vEgo = speed_mph * CV.MPH_TO_MS
   CS.gearShifter = structs.CarState.GearShifter.drive
@@ -33,17 +35,20 @@ def car_state(speed_mph=15, left=False, right=False):
   CS.rightBlinker = right
   CS.steeringAngleDeg = 0
   CS.steeringRateDeg = 0
-  CS.steeringTorque = 0
+  # Signaled-turn fixtures include deliberate input unless explicitly disabled.
+  driver_turning = (left != right) if driver_turning is None else driver_turning
+  CS.steeringTorque = 2.0 if driver_turning else 0.0
   CS.yawRate = 0
-  CS.steeringPressed = False
+  CS.steeringPressed = driver_turning
   return CS
 
 
 def model(left_prob=0.9, right_prob=0.9, left_edge=-2.0, right_edge=2.0,
           left_edge_std=0.2, right_edge_std=0.2, path_y=0.0):
   def line(y):
-    return SimpleNamespace(y=[y] * 10)
+    return SimpleNamespace(x=[float(i * 5) for i in range(10)], y=[y] * 10)
   return SimpleNamespace(
+    laneLines=[line(-5.0), line(-1.8), line(1.8), line(5.0)],
     laneLineProbs=[0.0, left_prob, right_prob, 0.0],
     roadEdges=[line(left_edge), line(right_edge)],
     roadEdgeStds=[left_edge_std, right_edge_std],
@@ -257,58 +262,29 @@ def test_above_turn_speed_does_not_change_high_speed_behavior(mocker):
   assert not feature.pending
 
 
-def test_armed_turn_requires_lane_confidence_once_then_latches(mocker):
+@pytest.mark.parametrize("speed", [15, 50])
+def test_resume_requires_continuously_confirmed_lanes_at_all_speeds(mocker, speed):
   feature = PostTurnResume(make_params(mocker))
-  assert feature.update(car_state(speed_mph=20, left=True), model(), True, True)[0] == PostTurnAction.pause
-
-  high_speed = car_state(speed_mph=50)
-  unavailable_model = model(left_prob=0.0, right_prob=0.0)
-  for _ in range(round(feature.HIGH_SPEED_STABLE_SECONDS / DT_CTRL) + 5):
-    action, warning = feature.update(high_speed, unavailable_model, False, False)
-    assert action == PostTurnAction.waiting
-    assert warning is None
-  assert not feature.high_speed_lane_confirmed
+  assert feature.update(car_state(left=True), model(), True, True)[0] == PostTurnAction.pause
+  settled = car_state(speed_mph=speed)
+  feature.update(settled, model(), True, False)
+  # A single good sample cannot authorize recovery on stale/absent lanes.
+  assert not run_until_resume(feature, settled, model(), model_valid=False)
   assert feature.stable_ticks == 0
-
-  # One valid, confident model sample latches lane confidence for this sequence.
-  action, warning = feature.update(high_speed, model(), True, False)
-  assert action == PostTurnAction.waiting
-  assert warning is None
-  assert feature.high_speed_lane_confirmed
-
-  # Subsequent confidence flicker must not restart confirmation or the countdown.
-  for _ in range(round(feature.HIGH_SPEED_STABLE_SECONDS / DT_CTRL) - 1):
-    action, warning = feature.update(high_speed, unavailable_model, False, False)
-    assert action == PostTurnAction.waiting
-    assert warning is None
-
-  seen = []
-  for _ in range(round(feature.resume_delay / DT_CTRL) + 2):
-    action, warning = feature.update(high_speed, unavailable_model, False, False)
-    if warning is not None:
-      seen.append(warning)
-    if action == PostTurnAction.resume:
-      break
-  else:
-    raise AssertionError("high-speed escape did not resume MADS")
-
-  assert seen == [3, 2, 1]
+  for _ in range(round(feature.stable_seconds / DT_CTRL) + 2):
+    feature.update(settled, model(), True, False)
+  assert feature.countdown > 0
+  feature.update(settled, model(left_prob=0.1), True, False)
+  assert feature.countdown == 0
+  assert feature.stable_ticks == 0
+  assert run_until_resume(feature, settled, model())
 
 
-def test_high_speed_escape_still_waits_for_driver_steering(mocker):
+def test_high_speed_resume_still_waits_for_driver_steering(mocker):
   feature = PostTurnResume(make_params(mocker))
-  assert feature.update(car_state(speed_mph=20, right=True), model(), True, True)[0] == PostTurnAction.pause
-
-  high_speed = car_state(speed_mph=50)
-  feature.update(high_speed, model(), True, False)
-  assert feature.high_speed_lane_confirmed
-  high_speed.steeringPressed = True
-  high_speed.steeringTorque = 2.0
-  for _ in range(round(feature.HIGH_SPEED_STABLE_SECONDS / DT_CTRL) + 5):
-    action, warning = feature.update(high_speed, model(left_prob=0.0, right_prob=0.0), False, False)
-    assert action == PostTurnAction.waiting
-    assert warning is None
-
+  assert feature.update(car_state(right=True), model(), True, True)[0] == PostTurnAction.pause
+  high_speed = car_state(speed_mph=50, driver_turning=True)
+  assert not run_until_resume(feature, high_speed, model())
   assert feature.stable_ticks == 0
   assert feature.countdown == 0.0
 
@@ -396,7 +372,7 @@ def test_strong_driver_takeover_during_countdown_restarts_stability(mocker):
   feature = PostTurnResume(make_params(mocker))
   assert feature.update(car_state(left=True), model(), True, True)[0] == PostTurnAction.pause
   settled = car_state(speed_mph=35)
-  for _ in range(round(feature.HIGH_SPEED_STABLE_SECONDS / DT_CTRL) + 2):
+  for _ in range(round(feature.stable_seconds / DT_CTRL) + 2):
     feature.update(settled, model(), True, False)
   assert feature.countdown > 0
 
@@ -519,7 +495,6 @@ def test_relaxed_mode_does_not_use_road_edges_above_turn_speed(mocker):
   curb_model = model(left_prob=0.1, right_prob=0.1)
 
   assert not run_until_resume(feature, car_state(speed_mph=50), curb_model)
-  assert not feature.high_speed_lane_confirmed
 
 
 def test_countdown_resets_when_driver_turns_again(mocker):
@@ -548,7 +523,6 @@ def test_opposite_consecutive_turn_replaces_direction_and_resumes_after_final_tu
   feature.update(car_state(), model(), True, False)
 
   # Start an opposite turn before the first sequence can resume.
-  feature.high_speed_lane_confirmed = True
   feature.stable_ticks = 20
   feature.countdown = 2.0
   action, warning = feature.update(car_state(left=True), model(), True, False)
@@ -557,7 +531,6 @@ def test_opposite_consecutive_turn_replaces_direction_and_resumes_after_final_tu
   assert feature.pending
   assert feature.direction == "left"
   assert feature.active_blinker_direction == "left"
-  assert not feature.high_speed_lane_confirmed
   assert feature.stable_ticks == 0
   assert feature.countdown == 0.0
 
@@ -629,3 +602,123 @@ def test_control_resets_do_not_remove_diagnostic_rate_limit(mocker):
     feature._sample_diagnostics(cs, model())
   observations = [call for call in log.call_args_list if call.args[0] == "handover_observation"]
   assert len(observations) == 2
+
+
+@pytest.mark.parametrize("left,right", [(True, False), (False, True), (True, True), (False, False)])
+def test_blinker_without_driver_pressure_never_pauses(mocker, left, right):
+  feature = PostTurnResume(make_params(mocker))
+  state = car_state(speed_mph=8, left=left, right=right, driver_turning=False)
+  for _ in range(100):
+    assert feature.update(state, model(), True, True)[0] == PostTurnAction.none
+  assert not feature.pending
+
+
+def test_light_driver_correction_does_not_trigger_turn_pause(mocker):
+  feature = PostTurnResume(make_params(mocker))
+  state = car_state(left=True)
+  state.steeringTorque = 0.5
+  assert feature.update(state, model(), True, True)[0] == PostTurnAction.none
+  state.steeringTorque = 2.0
+  assert feature.update(state, model(), True, True)[0] == PostTurnAction.pause
+
+
+def test_hazards_prevent_resume(mocker):
+  feature = PostTurnResume(make_params(mocker))
+  feature.update(car_state(left=True), model(), True, True)
+  assert not run_until_resume(feature, car_state(left=True, right=True), model())
+  assert feature.last_wait_reason == "blinker_active"
+
+
+def test_resume_speed_can_exceed_pause_speed(mocker):
+  params = make_params(mocker)
+  old_get = params.get.side_effect
+  params.get.side_effect = lambda key, **kw: {"RivianPostTurnMaxSpeed": 10, "RivianPostTurnMinResumeSpeed": 15}.get(key, old_get(key, **kw))
+  feature = PostTurnResume(params)
+  assert feature.last_config_error is None
+  assert feature.update(car_state(speed_mph=8, left=True), model(), True, True)[0] == PostTurnAction.pause
+  assert not run_until_resume(feature, car_state(speed_mph=12), model())
+  assert run_until_resume(feature, car_state(speed_mph=16), model())
+
+
+@pytest.mark.parametrize("bad_geometry", ["nan", "crossed", "wide", "short", "unordered", "missing", "path_outside", "prob_nan"])
+def test_invalid_lane_geometry_never_authorizes_resume(mocker, bad_geometry):
+  feature = PostTurnResume(make_params(mocker))
+  feature.update(car_state(left=True), model(), True, True)
+  road = model()
+  if bad_geometry == "nan":
+    road.laneLines[1].y[2] = float("nan")
+  elif bad_geometry == "crossed":
+    road.laneLines[1], road.laneLines[2] = road.laneLines[2], road.laneLines[1]
+  elif bad_geometry == "wide":
+    road.laneLines[2].y = [5.0] * 10
+  elif bad_geometry == "short":
+    road.laneLines[1].x = [i * 0.1 for i in range(10)]
+  elif bad_geometry == "unordered":
+    road.laneLines[1].x[3] = 1.0
+  elif bad_geometry == "missing":
+    road.laneLines = []
+  elif bad_geometry == "path_outside":
+    road.position.y = [2.0] * 10
+  else:
+    road.laneLineProbs[1] = float("nan")
+  assert not run_until_resume(feature, car_state(speed_mph=40), road)
+  assert feature.stable_ticks == 0
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_turn_pause_and_resume_preserve_imported_road_edge_behavior(mocker, side):
+  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+  from cereal import log
+  alc_params = mocker.Mock()
+  alc_params.get.side_effect = lambda key, **kw: {"AutoLaneChangeTimer": 1, "LaneTurnValue": 0}[key]
+  alc_params.get_bool.return_value = False
+  for module in ("auto_lane_change", "lane_turn_desire"):
+    mocker.patch(f"openpilot.sunnypilot.selfdrive.controls.lib.{module}.Params", return_value=alc_params)
+  helper = DesireHelper()
+  feature = PostTurnResume(make_params(mocker))
+  cs = car_state(speed_mph=25, left=side > 0, right=side < 0, driver_turning=False)
+  road = model()
+  # Existing edge check keeps a blinker-only request waiting. It must not
+  # trigger our separate low-speed turn handoff.
+  for _ in range(30):
+    helper.update(cs, True, 1.0, True, True)
+    road.meta.laneChangeState = helper.lane_change_state
+    assert feature.update(cs, road, True, True)[0] == PostTurnAction.none
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  # At turn speed, deliberate input hands steering to the driver. Disabling
+  # lateral assistance resets the native lane-change state.
+  cs.vEgo = 8 * CV.MPH_TO_MS
+  cs.steeringPressed, cs.steeringTorque = True, side * 2.0
+  helper.update(cs, True, 1.0, True, True)
+  road.meta.laneChangeState = helper.lane_change_state
+  assert feature.update(cs, road, True, True)[0] == PostTurnAction.pause
+  helper.update(cs, False, 1.0, True, True)
+  assert helper.lane_change_state == log.LaneChangeState.off
+  cs.steeringPressed, cs.steeringTorque = False, 0.0
+  cs.vEgo = 25 * CV.MPH_TO_MS
+  assert not run_until_resume(feature, cs, road)  # signal still on
+  cs.leftBlinker = cs.rightBlinker = False
+  assert run_until_resume(feature, cs, road)
+  helper.update(cs, True, 1.0, True, True)
+  # A later request must pass the normal edge check again.
+  cs.leftBlinker, cs.rightBlinker = side > 0, side < 0
+  for _ in range(30):
+    helper.update(cs, True, 1.0, True, True)
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  # Preserve upstream's explicit nudge override, rather than silently changing it.
+  cs.steeringPressed, cs.steeringTorque = True, side * 2.0
+  helper.update(cs, True, 1.0, True, True)
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+  road.meta.laneChangeState = helper.lane_change_state
+  feature.reset()
+  assert feature.update(cs, road, True, True)[0] == PostTurnAction.none
+
+
+def test_path_origin_roundoff_does_not_prevent_lane_confirmation(mocker):
+  feature = PostTurnResume(make_params(mocker))
+  feature.update(car_state(left=True), model(), True, True)
+  road = model()
+  road.position.x[0] = 1e-10
+  assert run_until_resume(feature, car_state(speed_mph=25), road)
+  road.position.x[0] = 2.0
+  assert not feature._lane_confident(road, True)
