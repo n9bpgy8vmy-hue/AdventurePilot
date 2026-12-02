@@ -1,6 +1,8 @@
 from types import SimpleNamespace
+import sys
 
-from openpilot.system.manager.process_config import camerad_required, run_rivian_vision_bsm_observer
+from openpilot.system.manager.process_config import camerad_required, run_rivian_vision_bsm_observer, managed_processes
+from openpilot.system.manager.process import nativelauncher
 
 
 class FakeParams:
@@ -36,3 +38,14 @@ def test_bench_mode_starts_camera_without_starting_driver_preview():
   assert camerad_required(False, FakeParams(True, bench=True), unknown)
   assert not camerad_required(False, FakeParams(True), unknown)
   assert not camerad_required(False, FakeParams(False, bench=True), unknown)
+
+
+def test_bsm_runtime_is_not_preimported_into_manager(mocker):
+  observer = managed_processes["rivian_vision_bsmd"]
+  imports = mocker.patch("openpilot.system.manager.process.importlib.import_module")
+  observer.prepare()
+  imports.assert_not_called()
+  # The execution boundary must replace the inherited interpreter, not fork a
+  # Python launcher that reuses manager's already-imported numerical libraries.
+  assert observer.launcher is nativelauncher
+  assert observer.cmdline == [sys.executable, "-m", "openpilot.sunnypilot.rivianpilot.vision_bsmd"]

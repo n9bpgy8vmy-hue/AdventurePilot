@@ -25,30 +25,38 @@ def event(x, y, kind, slot=0):
   return MouseEvent(MousePos(x, y), slot, kind == 'press', kind == 'release', kind == 'down', 10.0)
 
 
-def tap(widget, index=0):
-  rect = widget._button_rect(index)
+def tap(widget):
+  rect = widget._button_rect()
   x, y = rect.x + rect.width / 2, rect.y + rect.height / 2
   widget._handle_mouse_event(event(x, y, 'press'))
   widget._handle_mouse_event(event(x, y, 'release'))
 
 
-@pytest.mark.parametrize("index,value", list(enumerate([2, 0, 3])))
-def test_two_tap_selection_writes_only_lane_preference(picker, index, value):
+@pytest.mark.parametrize("current,value", [(0, 2), (2, 3), (3, 0)])
+def test_one_tap_cycles_only_lane_preference(picker, current, value):
+  picker.selected = current
   tap(picker)
-  assert picker.expanded
-  picker.params.put.assert_not_called()
-  tap(picker, index)
   picker.params.put.assert_called_once_with(PARAM, value, block=False)
+  assert picker.selected == current
   picker.params.get.return_value = value
   picker._update_state()
   assert picker.selected == value
-  assert not picker.expanded
+  assert picker._pending_value is None
+
+
+def test_rapid_taps_cycle_from_latest_request(picker):
+  for expected in (3, 0, 2, 3):
+    tap(picker)
+    assert picker._pending_value == expected
+  assert [call.args for call in picker.params.put.call_args_list] == [(PARAM, v) for v in (3, 0, 2, 3)]
+  picker.params.get.return_value = 3
+  picker._update_state()
+  assert picker.selected == 3
   assert picker._pending_value is None
 
 
 def test_drag_off_button_never_selects_even_after_return(picker):
-  tap(picker)
-  rect = picker._button_rect(2)
+  rect = picker._button_rect()
   x, y = rect.x + 20, rect.y + 20
   picker._handle_mouse_event(event(x, y, 'press'))
   picker._handle_mouse_event(event(x - 50, y, 'down'))
@@ -57,9 +65,25 @@ def test_drag_off_button_never_selects_even_after_return(picker):
   assert picker.consumed and not picker.captured
 
 
+def test_small_finger_movement_within_choice_still_selects(picker):
+  rect = picker._button_rect()
+  x, y = rect.x + rect.width / 2, rect.y + rect.height / 2
+  picker._handle_mouse_event(event(x, y, 'press'))
+  picker._handle_mouse_event(event(x + 12, y + 8, 'down'))
+  picker._handle_mouse_event(event(x + 12, y + 8, 'release'))
+  picker.params.put.assert_called_once_with(PARAM, 3, block=False)
+
+
+def test_release_outside_button_does_not_select(picker):
+  rect = picker._button_rect()
+  y = rect.y + rect.height / 2
+  picker._handle_mouse_event(event(rect.x + rect.width - 2, y, 'press'))
+  picker._handle_mouse_event(event(rect.x + rect.width + 2, y, 'release'))
+  picker.params.put.assert_not_called()
+
+
 def test_alert_or_disengaging_feature_cancels_active_tap(picker):
-  tap(picker)
-  rect = picker._button_rect(2)
+  rect = picker._button_rect()
   picker._handle_mouse_event(event(rect.x + 20, rect.y + 20, 'press'))
   picker.set_available(False)
   picker._handle_mouse_event(event(rect.x + 20, rect.y + 20, 'release'))
@@ -71,7 +95,6 @@ def test_navigation_owns_touches_that_begin_elsewhere(picker):
   picker._handle_mouse_event(event(50, 150, 'press'))
   rect = picker._button_rect()
   picker._handle_mouse_event(event(rect.x + 20, rect.y + 20, 'release'))
-  assert not picker.expanded
   assert not picker.consumed
 
 
@@ -99,31 +122,27 @@ def test_parent_home_click_is_suppressed_for_picker_tap(picker, mocker):
   release.assert_called_once()
 
 
-def test_remote_preference_refresh_and_timeout(picker, mocker):
-  tap(picker)
+def test_remote_preference_refresh(picker, mocker):
   picker.params.get.return_value = 3
   mocker.patch('openpilot.selfdrive.ui.sunnypilot.mici.onroad.lane_position_selector.time.monotonic', return_value=100000000)
   picker._update_state()
   assert picker.selected == 3
-  assert not picker.expanded
 
 
 def test_save_failure_keeps_old_selection_and_reports_failure(picker, mocker):
   mocker.patch('openpilot.selfdrive.ui.sunnypilot.mici.onroad.lane_position_selector.cloudlog.exception')
   picker.params.put.side_effect = OSError('read only')
   tap(picker)
-  tap(picker, 2)
   assert picker.selected == 2
   assert picker._error_until == 13
 
 
-def test_all_three_buttons_fit_camera_area_without_overlap(picker):
-  tap(picker)
-  rects = [picker._button_rect(i) for i in range(len(OPTIONS))]
-  assert rects[0].x >= 96  # driver-monitoring icon remains unobstructed
-  assert rects[-1].x + rects[-1].width <= 476
-  assert all(a.x + a.width < b.x for a, b in zip(rects, rects[1:], strict=False))
-  assert all(r.height >= 44 for r in rects)
+def test_large_button_fits_camera_area_without_covering_driver_icon(picker):
+  rect = picker._button_rect()
+  assert rect.x >= 96
+  assert rect.x + rect.width <= 476
+  assert rect.width >= 196 and rect.height >= 72
+  assert rect.y + rect.height <= 240
 
 
 def test_critical_alerts_signals_and_other_vehicles_hide_picker():
@@ -141,7 +160,6 @@ def test_critical_alerts_signals_and_other_vehicles_hide_picker():
 
 def test_async_write_is_not_shown_as_saved_until_read_back(picker, mocker):
   tap(picker)
-  tap(picker, 2)
   assert picker.selected == 2
   assert picker._pending_value == 3
   picker._update_state()
@@ -158,4 +176,4 @@ def test_legacy_center_is_displayed_as_default(picker):
   picker._last_read = -1.0
   picker._update_state()
   assert picker.selected == 0
-  assert dict(OPTIONS)[picker.selected] == "Default"
+  assert dict(OPTIONS)[picker.selected] == "DEFAULT"

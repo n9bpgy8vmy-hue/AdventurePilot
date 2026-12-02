@@ -1,6 +1,7 @@
 import os
 import operator
 import platform
+import sys
 
 from cereal import car, custom
 from openpilot.common.params import Params
@@ -165,7 +166,11 @@ procs = [
   PythonProcess("uploader", "system.loggerd.uploader", uploader_ready),
   PythonProcess("statsd", "system.statsd", always_run),
   PythonProcess("feedbackd", "selfdrive.ui.feedback.feedbackd", only_onroad),
-  PythonProcess("rivian_vision_bsmd", "sunnypilot.rivianpilot.vision_bsmd", run_rivian_vision_bsm_observer),
+  # Exec a fresh interpreter: PythonProcess.prepare imports modules in manager,
+  # but BSM installs private NumPy/OpenCV paths and thread environment settings.
+  # Keep those optional dependencies out of manager and its other forked children.
+  NativeProcess("rivian_vision_bsmd", ".",
+                [sys.executable, "-m", "openpilot.sunnypilot.rivianpilot.vision_bsmd"], run_rivian_vision_bsm_observer),
 
   # debug procs
   NativeProcess("bridge", "cereal/messaging", ["./bridge"], notcar),

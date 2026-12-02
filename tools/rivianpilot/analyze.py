@@ -24,7 +24,8 @@ LANE_FIELDS = ("action", "source", "speed_ms", "published_offset_m", "requested_
                "nudge_remaining_seconds", "nudge_direction", "nudge_magnitude_inches", "nudge_held", "nudge_suspended",
                "reference", "reference_state", "movement_clearance_m", "lane_width_m", "path_y_m", "lane_center_y_m",
                "vehicle_left_clearance_m", "vehicle_right_clearance_m", "planned_left_clearance_m", "planned_right_clearance_m",
-               "controller_saturated", "requested_torque", "applied_torque")
+               "controller_saturated", "requested_torque", "applied_torque",
+               "speed_based_offset", "offset_city_rate", "offset_highway_rate", "offset_ramp_time")
 
 
 def finite(value):

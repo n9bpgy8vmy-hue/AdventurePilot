@@ -1,4 +1,5 @@
 from cereal import custom
+import pytest
 from opendbc.car import structs
 
 from openpilot.common.constants import CV
@@ -301,3 +302,22 @@ def test_post_turn_requires_model_stream_checks_and_a_received_frame(mocker):
     mads.update_post_turn_resume(car_state(20))
     assert mads.post_turn_resume.update.call_args.args[2] is expected
   mads.selfdrive.sm.all_checks.assert_called_with(['modelV2'])
+
+
+@pytest.mark.parametrize("regen", [False, True])
+@pytest.mark.parametrize("pause", [False, True])
+def test_already_held_brake_obeys_selected_mads_mode(mocker, regen, pause):
+  mads = make_mads(mocker)
+  mads.enabled = True
+  mads.selfdrive.enabled = False
+  mads.steering_mode_on_brake = MadsSteeringModeOnBrake.PAUSE if pause else MadsSteeringModeOnBrake.REMAIN_ACTIVE
+  cs = car_state(0)
+  cs.standstill = True
+  cs.brakePressed = not regen
+  cs.regenBraking = regen
+  mads.selfdrive.CS_prev = cs
+  mads.state_machine.state = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.enabled
+  mocker.patch.object(mads, "update_post_turn_resume")
+  mocker.patch.object(mads, "should_silent_lkas_enable", return_value=False)
+  mads.update_events(cs)
+  assert mads.events_sp.has(custom.OnroadEventSP.EventName.silentLkasDisable) == pause

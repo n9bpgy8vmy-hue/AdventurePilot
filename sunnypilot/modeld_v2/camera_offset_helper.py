@@ -10,6 +10,8 @@ import numpy as np
 
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 
+MAX_CAMERA_OFFSET = 0.35  # m; base setting only, separate from the dynamic offset.
+
 
 class CameraOffsetHelper:
   MAX_RIVIANPILOT_DYNAMIC_OFFSET_M = 15.0 * 0.0254
@@ -18,6 +20,28 @@ class CameraOffsetHelper:
   def __init__(self):
     self.camera_offset = 0.0
     self.actual_camera_offset = 0.0
+    self.base_camera_offset = 0.0
+
+  @staticmethod
+  def load_base_offset(params):
+    offset = params.get("CameraOffset", return_default=True)
+    try:
+      valid = math.isfinite(float(offset)) and abs(float(offset)) <= MAX_CAMERA_OFFSET + 1e-6
+    except (TypeError, ValueError, OverflowError):
+      valid = False
+    if not valid:
+      offset = 0.0
+      params.put("CameraOffset", offset)
+    return float(offset)
+
+  def lane_change_offset_ready(self) -> bool:
+    # Check the transform consumed by inference, not only the producer's target.
+    # Base calibration remains in effect; only the temporary positioning offset
+    # must settle. This condition gates initiation, never an ongoing maneuver.
+    tolerance = 0.1 * 0.0254
+    return (math.isfinite(self.camera_offset) and math.isfinite(self.actual_camera_offset) and
+            abs(self.camera_offset - self.base_camera_offset) <= tolerance and
+            abs(self.actual_camera_offset - self.base_camera_offset) <= tolerance)
 
   @staticmethod
   def get_v_horizon(intrinsics, rpy_calib):
@@ -53,6 +77,7 @@ class CameraOffsetHelper:
     must not bypass that ramp here. Its existing one-second heartbeat watchdog
     still removes an unavailable or invalid producer.
     """
+    self.base_camera_offset = base_offset
     force_zero = (steering_pressed or not in_drive or not lat_active or
                   not self.valid_rivianpilot_dynamic_offset(dynamic_offset, updated, now))
     self.set_offset(base_offset + (0.0 if force_zero else dynamic_offset), immediate=force_zero)

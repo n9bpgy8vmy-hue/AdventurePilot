@@ -275,7 +275,7 @@ def test_active_offset_display_reports_applied_direction_and_limiter():
   feature._publish_active_offset_status(-6 * 0.0254, -3.5 * 0.0254, "automatic_curve_referenced",
                                         "boundary_clearance", 2.0)
 
-  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Curve Offset • Right 3.5 in")
+  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Auto Curve Offset • Right 3.5 in")
   memory.put.assert_any_call("RivianPilotActiveOffsetDetail", "Boundary limited • requested 6.0 in")
   memory.put.assert_any_call("RivianPilotActiveOffsetHeartbeat", 2.0)
 

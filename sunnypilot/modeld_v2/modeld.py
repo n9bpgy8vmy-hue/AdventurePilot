@@ -372,7 +372,7 @@ def main(demo=False):
       model.lat_delay = get_lat_delay(params, sm["liveDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
     if sm.frame % 4 == 0:
-      base_camera_offset = params.get("CameraOffset", return_default=True)
+      base_camera_offset = camera_offset_helper.load_base_offset(params)
       dynamic_camera_offset = params.get("RivianPilotDynamicCameraOffset", return_default=True)
       dynamic_offset_updated = params.get("RivianPilotDynamicCameraOffsetUpdated", return_default=True)
       camera_offset_helper.set_rivianpilot_offset(
@@ -447,7 +447,8 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
+                offset_ready=camera_offset_helper.lane_change_offset_ready())
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
