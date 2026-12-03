@@ -142,7 +142,8 @@ def test_large_button_fits_camera_area_without_covering_driver_icon(picker):
   assert rect.x >= 96
   assert rect.x + rect.width <= 476
   assert rect.width >= 196 and rect.height >= 72
-  assert rect.y + rect.height <= 240
+  assert rect.y + rect.height == 240 - 18
+  assert rect.x + rect.width == 476 - 28
 
 
 def test_critical_alerts_signals_and_other_vehicles_hide_picker():
@@ -177,3 +178,11 @@ def test_legacy_center_is_displayed_as_default(picker):
   picker._update_state()
   assert picker.selected == 0
   assert dict(OPTIONS)[picker.selected] == "DEFAULT"
+
+
+@pytest.mark.parametrize("origin", [(0, 0), (25, 15)])
+def test_bottom_right_picker_does_not_use_old_top_hit_target(picker, origin):
+  x, y = origin
+  picker.set_rect(rl.Rectangle(x, y, 476, 240))
+  assert picker._option_at(MousePos(x + 350, y + 50)) is None
+  assert picker._option_at(MousePos(x + 350, y + 190)) == 0

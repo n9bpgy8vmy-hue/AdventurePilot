@@ -75,12 +75,12 @@ def make_desire(mocker):
 
 @pytest.mark.parametrize("direction", [-1, 1])
 @pytest.mark.parametrize("inches", [0, 2, 4, 7])
-def test_lane_change_waits_for_consumed_transform(mocker, direction, inches):
+def test_lane_change_does_not_wait_for_zero_offset(mocker, direction, inches):
   desire = make_desire(mocker)
   helper = CameraOffsetHelper()
   base = 0.02
   helper.set_offset(base + direction * inches * INCH_TO_M, immediate=True)
-  helper.set_rivianpilot_offset(base, 0.0, 1.0, 1.0, steering_pressed=False, in_drive=True, lat_active=True)
+  helper.set_rivianpilot_offset(base, direction * inches * INCH_TO_M, 1.0, 1.0, steering_pressed=False, in_drive=True, lat_active=True)
   cs = SimpleNamespace(vEgo=30.0, leftBlinker=direction > 0, rightBlinker=direction < 0,
                        steeringPressed=False, steeringTorque=0.0,
                        leftBlindspot=False, rightBlindspot=False, brakePressed=False)
@@ -91,17 +91,16 @@ def test_lane_change_waits_for_consumed_transform(mocker, direction, inches):
     helper.update(np.eye(3, dtype=np.float32), np.eye(3, dtype=np.float32), sm, False)
     ready = helper.lane_change_offset_ready()
     desire.update(cs, True, 1.0, offset_ready=ready)
-    if not ready:
-      assert desire.lane_change_state == log.LaneChangeState.preLaneChange
+    assert ready
     if desire.lane_change_state == log.LaneChangeState.laneChangeStarting:
       started_at = frame
-      assert abs(helper.actual_camera_offset - base) <= 0.1 * INCH_TO_M
+      assert helper.actual_camera_offset - base == pytest.approx(direction * inches * INCH_TO_M)
       # A later readiness change must not abort an already-started maneuver.
       desire.update(cs, True, 1.0, offset_ready=False)
       assert desire.lane_change_state == log.LaneChangeState.laneChangeStarting
       break
   assert started_at is not None
-  assert started_at > 3 if inches else started_at <= 3
+  assert started_at <= 3
 
 
 def test_waiting_maneuver_cancels_on_signal_release_and_keeps_edge_guard(mocker):
@@ -120,32 +119,6 @@ def test_waiting_maneuver_cancels_on_signal_release_and_keeps_edge_guard(mocker)
   assert desire.lane_change_state == log.LaneChangeState.preLaneChange
 
 
-@pytest.mark.parametrize("smooth", [False, True])
-def test_recovery_requires_fresh_geometry_and_never_restores_nudge(smooth):
-  feature = LanePositionController(params({"RivianPilotSpeedBasedOffset": smooth,
-                                          "RivianPilotLanePositionPreference": 2, "RivianPilotCurveOffset": False}))
-  cs, controls = car_state(), SimpleNamespace(desiredCurvature=0.0)
-  feature.nudge_direction, feature.nudge_magnitude_inches = 1, 5
-  for i in range(100):
-    feature.update(cs, True, model(), controls, now=1 + i * 0.11)
-  cs.leftBlinker = True
-  feature.update(cs, True, model(), controls, now=12.1)
-  assert feature.nudge_direction == 0
-  cs.leftBlinker = False
-  for i in range(70):
-    feature.update(cs, True, model(), controls, now=12.3 + i * 0.11, model_frame=5)
-  assert feature.last_output == 0
-  assert not feature.lane_change_suppressed
-  assert feature.offset_recovery_pending
-  for i in range(9):
-    feature.update(cs, True, model(), controls, now=20.1 + i * 0.11, model_frame=10+i)
-    assert feature.last_output == 0
-  for i in range(100):
-    feature.update(cs, True, model(), controls, now=21.2 + i * 0.11, model_frame=30+i)
-  assert not feature.lane_change_suppressed
-  assert feature.nudge_direction == 0
-  assert feature.last_output == pytest.approx(3 * INCH_TO_M, abs=0.001)
-
 
 def test_hidden_automatic_status_keeps_manual_status_and_does_not_change_output(mocker):
   memory = mocker.MagicMock()
@@ -157,9 +130,9 @@ def test_hidden_automatic_status_keeps_manual_status_and_does_not_change_output(
   assert not any("Lane Position" in str(c) for c in memory.put.call_args_list)
   feature.nudge_direction, feature.nudge_magnitude_inches = 1, 4
   feature._publish_active_offset_status(0.05, 0.05, "automatic_curve_referenced", "approved", 3.0)
-  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Manual Nudge • Left 4 in held")
+  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Manual L held")
   feature._publish_active_offset_status(0.05, 0.05, "manual_nudge", "approved", 4.0)
-  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", "Manual Nudge • Left 2.0 in")
+  memory.put.assert_any_call("RivianPilotActiveOffsetTitle", 'Manual L 2"')
 
 
 def test_default_off_preserves_existing_position_steps():

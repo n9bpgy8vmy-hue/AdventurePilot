@@ -213,7 +213,7 @@ sections:
     widget: toggle
     title: Enable Manual Nudge
     description: Hold a model-relative offset after a deliberate press-and-release nudge, without a timeout. Another same-direction gesture
-      adds one inch; an opposite gesture cancels. Curves temporarily take priority. Using a blinker, changing lanes, disengaging, or selecting another mode clears the nudge.
+      adds one inch; an opposite gesture cancels. Curves temporarily take priority. Starting an assisted lane change, disengaging, or selecting another mode clears the nudge. Stopping with steering assist active does not. Brief boundary-confidence loss holds the applied distance without increasing it; sustained uncertainty or limited clearance can reduce it.
     visibility:
     - type: capability
       field: brand
@@ -605,17 +605,6 @@ sections:
       - type: capability
         field: brand
         equals: rivian
-    - key: RivianPilotVisionBSMEnabled
-      widget: toggle
-      title: Vision Blind-Spot Observer
-      description: Experimental observation and alert only. Uses the active-blinker side-window mask at 1 FPS, briefly confirms candidates
-        at up to 2 FPS, and automatically slows or disables itself under system load. It never changes steering or vehicle controls.
-      visibility:
-      - type: capability
-        field: brand
-        equals: rivian
-      enablement:
-      - $ref: '#/macros/offroad'
 - id: blinker
   title: Blinker Control
   description: Lateral pause behavior during turn signals

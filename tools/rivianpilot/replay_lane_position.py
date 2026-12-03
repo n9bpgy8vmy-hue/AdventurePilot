@@ -9,6 +9,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 from openpilot.sunnypilot.rivianpilot.lane_position_controller import LanePositionController
@@ -36,6 +37,13 @@ def replay(paths, baseline, output):
   spec.loader.exec_module(module)
   stores = [ReplayParams(), ReplayParams()]
   controllers, state = [], {}
+  diagnostics = [{}, {}]
+
+  def capture(index):
+    def record(action, **fields):
+      if action in ("sample", "lane_change_offset", "lane_change_suppressed", "offset_recovery_wait", "reset"):
+        diagnostics[index] = {"action": action, **fields}
+    return record
   count = 0
   recorded_setting_keys = {
     "configured_lane_position": "RivianPilotLanePositionPreference",
@@ -63,6 +71,8 @@ def replay(paths, baseline, output):
           for store in stores:
             store.values["RivianPilotFeatureLogging"] = False
           controllers = [module.LanePositionController(stores[0]), LanePositionController(stores[1])]
+          for index, feature in enumerate(controllers):
+            feature._log = capture(index)
         if kind == "logMessage":
           try:
             msg = json.loads(event.logMessage).get("msg", {})
@@ -86,14 +96,19 @@ def replay(paths, baseline, output):
           continue
         for feature in controllers:
           feature.update(cs, cc.latActive, road, controls, now=now, model_valid=mv and 0 <= now - mt < 0.2, model_frame=road.frameId)
+          if not math.isfinite(feature.last_output or 0.0) or abs(feature.last_output or 0.0) > 10 * 0.0254 + 1e-6:
+            raise RuntimeError(f"Invalid offset at {now}: {feature.last_output}")
           if feature.faulted:
             raise RuntimeError(f"Controller fault at {now}")
         row = dict(t=now, speed_ms=cs.vEgo, lat_active=cc.latActive, driver_steering=cs.steeringPressed,
                    lateral_accel=controls.desiredCurvature * cs.vEgo ** 2, left_prob=road.laneLineProbs[1],
                    right_prob=road.laneLineProbs[2], lane_change=str(road.meta.laneChangeState))
-        for label, feature in zip(("old", "new"), controllers, strict=True):
+        for index, (label, feature) in enumerate(zip(("old", "new"), controllers, strict=True)):
           row.update({f"{label}_{k}": getattr(feature, k, False) for k in (
-            "last_output", "curve_direction", "curve_episode_id", "lane_change_suppressed", "offset_recovery_pending")})
+            "last_output", "curve_direction", "curve_episode_id", "lane_change_suppressed", "offset_recovery_pending",
+            "lane_position_preference", "nudge_direction")})
+          row.update({f"{label}_{k}": diagnostics[index].get(k) for k in (
+            "action", "source", "geometry_status", "limiter_reason", "requested_offset_m", "approved_target_offset_m", "geometry_age_s")})
         if writer is None:
           writer = csv.DictWriter(f, fieldnames=list(row))
           writer.writeheader()

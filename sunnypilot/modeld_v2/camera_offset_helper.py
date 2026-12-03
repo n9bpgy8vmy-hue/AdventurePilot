@@ -35,13 +35,14 @@ class CameraOffsetHelper:
     return float(offset)
 
   def lane_change_offset_ready(self) -> bool:
-    # Check the transform consumed by inference, not only the producer's target.
-    # Base calibration remains in effect; only the temporary positioning offset
-    # must settle. This condition gates initiation, never an ongoing maneuver.
-    tolerance = 0.1 * 0.0254
-    return (math.isfinite(self.camera_offset) and math.isfinite(self.actual_camera_offset) and
-            abs(self.camera_offset - self.base_camera_offset) <= tolerance and
-            abs(self.actual_camera_offset - self.base_camera_offset) <= tolerance)
+    # A valid positioning offset is compatible with a native lane change.
+    # Requiring zero here forced a separate recentering maneuver before the
+    # blinker could start the change. Keep malformed transforms gated, without
+    # changing the native timer, road-edge, or blind-spot checks.
+    return (all(math.isfinite(v) for v in (self.base_camera_offset, self.camera_offset, self.actual_camera_offset)) and
+            abs(self.base_camera_offset) <= MAX_CAMERA_OFFSET + 1e-6 and
+            abs(self.camera_offset - self.base_camera_offset) <= self.MAX_RIVIANPILOT_DYNAMIC_OFFSET_M + 1e-6 and
+            abs(self.actual_camera_offset) <= MAX_CAMERA_OFFSET + self.MAX_RIVIANPILOT_DYNAMIC_OFFSET_M + 1e-6)
 
   @staticmethod
   def get_v_horizon(intrinsics, rpy_calib):

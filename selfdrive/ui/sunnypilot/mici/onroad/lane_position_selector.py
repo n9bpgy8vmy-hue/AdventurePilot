@@ -46,7 +46,7 @@ class LanePositionSelector(Widget):
       self._cancelled = True
 
   def _button_rect(self):
-    return rl.Rectangle(self.rect.x + self.rect.width - 196 - 28, self.rect.y + 28, 196, 72)
+    return rl.Rectangle(self.rect.x + self.rect.width - 196 - 28, self.rect.y + self.rect.height - 72 - 18, 196, 72)
 
   def _option_at(self, pos):
     return 0 if rl.check_collision_point_rec(pos, self._button_rect()) else None

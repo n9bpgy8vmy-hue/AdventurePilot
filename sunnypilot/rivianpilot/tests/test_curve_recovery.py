@@ -149,7 +149,7 @@ def test_line_plus_edge_requires_stability_then_bounded_curve_offset(side, direc
   drive.run(45, accel=direction * 1.5, road=road)
   assert feature.last_output == pytest.approx(direction * 7 * INCH_TO_M)
   road.roadEdgeStds[side] = 0.8
-  outputs = drive.run(10, accel=direction * 1.5, road=road)
+  outputs = drive.run(15, accel=direction * 1.5, road=road)
   assert all(abs(b) <= abs(a) for a, b in zip(outputs, outputs[1:], strict=False))
   assert feature.last_output == 0
 
@@ -199,9 +199,9 @@ def test_lane_change_completion_is_separate_from_boundary_recovery(side, directi
   road.roadEdgeStds[side] = 0.8
   drive.run(30, accel=direction * 1.5, road=road)
   assert not feature.lane_change_suppressed
-  assert feature.offset_recovery_pending and feature.last_output == 0
+  assert feature.last_output == 0  # Geometry blocks output, not an extra post-change timer.
   road.roadEdgeStds[side] = 0.1
-  assert drive.run(18, accel=direction * 1.5, road=road) == [0] * 18
+  assert drive.run(9, accel=direction * 1.5, road=road) == [0] * 9
   drive.run(55, accel=direction * 1.5, road=road)
   assert not feature.offset_recovery_pending
   assert feature.nudge_direction == 0
