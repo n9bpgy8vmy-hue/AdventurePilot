@@ -45,9 +45,10 @@ CURVE_RAMP_OUT_MPS = 8.0 * INCH_TO_M
 # Position requests are relative to the model path, never to measured lane center.
 # Speed affects transition rate only. Preserve curve selection while stopped.
 POSITION_HOLD_SPEED_MS = 5.0 * CV.MPH_TO_MS
-LANE_CHANGE_BLINKER_LATCH_SECONDS = 2.5
-LANE_CHANGE_RECOVERY_SECONDS = 1.0
+GEOMETRY_HOLD_SECONDS = 0.5
+SOFT_GEOMETRY_FAILURES = ("lane confidence", "road edge uncertainty", "road edge confirming")
 LANE_CHANGE_HANDOFF_MPS = 6.0 * INCH_TO_M
+LANE_CHANGE_CARRY_MAX_SECONDS = 10.0  # Same upper bound as the native maneuver.
 POSITION_RAMP_LOW_SPEED_IN_MPS = 2.0 * INCH_TO_M
 POSITION_RAMP_HIGH_SPEED_IN_MPS = 1.0 * INCH_TO_M
 PREDICTIVE_LOOKAHEAD_START_S = 0.5
@@ -70,7 +71,8 @@ class LanePositionController:
   """Compute a bounded temporary model camera offset.
 
   The controller cannot send steering commands. Go Live only publishes a temporary
-  offset consumed by modeld; every invalid or uncertain state publishes zero.
+  offset consumed by modeld. Brief confidence loss can hold, but never enlarge,
+  an established offset; persistent uncertainty withdraws it.
   """
 
   def __init__(self, params: Params | None = None, params_memory: Params | None = None):
@@ -136,9 +138,11 @@ class LanePositionController:
     self.edge_geometry_reference = None
     self.edge_geometry_since = 0.0
     self.edge_geometry_at = 0.0
-    self.lane_change_blinker_until = 0.0
-    self.lane_change_recovery_since = 0.0
-    self.lane_change_handoff_output = 0.0
+    self.lane_change_state = 0
+    self.lane_change_started_at = 0.0
+    self.lane_change_carry_limit = 0.0
+    self.last_trusted_geometry_at = None
+    self.last_trusted_target = 0.0
     self.last_lane_change_log = 0.0
     self.faulted = False
     self.error_logged = False
@@ -218,19 +222,21 @@ class LanePositionController:
     return (self.offset_city_rate + blend * (self.offset_highway_rate - self.offset_city_rate)) * INCH_TO_M
 
   @staticmethod
-  def _native_lane_change_active(model) -> bool:
+  def _native_lane_change_state(model) -> int:
     try:
-      return int(model.meta.laneChangeState) != 0
-    except (AttributeError, TypeError, ValueError, OverflowError):
-      return False
+      state = model.meta.laneChangeState
+      # pycapnp enums expose .raw; int(_DynamicEnum) raises TypeError.
+      value = int(getattr(state, "raw", state))
+      return value if value in (0, 1, 2, 3) else -1
+    except AttributeError:
+      return 0
+    except (TypeError, ValueError, OverflowError):
+      return -1
 
-  def _begin_lane_change_handoff(self, reason: str, now: float) -> None:
-    if not self.lane_change_suppressed:
-      self.lane_change_suppressed = True
-      self.lane_change_handoff_output = self.last_output or 0.0
-      self._log("lane_change_started", reason=reason,
-                starting_offset_m=round(self.lane_change_handoff_output, 4),
-                fade_inches_per_second=round(LANE_CHANGE_HANDOFF_MPS / INCH_TO_M, 1))
+  def _begin_lane_change(self, now: float) -> None:
+    self.lane_change_suppressed = True  # Suppress nudge/curve requests, not the preferred offset.
+    self.offset_recovery_pending = True
+    self._log("lane_change_started", starting_offset_m=round(self.last_output or 0.0, 4))
     if self.nudge_direction:
       self._log("nudge_cancelled", reason="lane_change",
                 elapsed_seconds=round(max(0.0, now - self.nudge_started_at), 2),
@@ -250,20 +256,101 @@ class LanePositionController:
     self.curve_reference_samples = []
     self.curve_reference_clearance = None
     self.edge_geometry_reference = None
-    self.offset_recovery_pending = True
-    self.automatic_request_direction = 0
-    self.automatic_output = 0.0
-    self.offset_smoother.reset(0.0)
+    self.lane_change_started_at = now
+    recently_approved = (self.last_trusted_geometry_at is not None and
+                         now - self.last_trusted_geometry_at <= GEOMETRY_HOLD_SECONDS and
+                         self.automatic_output * self.last_trusted_target > 0)
+    self.lane_change_carry_limit = min(abs(self.automatic_output), abs(self.last_trusted_target)) if recently_approved else 0.0
+    # The native maneuver owns crossing the painted boundary. Carry only this
+    # prevalidated amount, never enlarge it on ambiguous crossing geometry.
+    self.offset_smoother.reset(self.automatic_output)
 
-  def _update_lane_change_handoff(self, update_dt: float, now: float) -> None:
-    max_step = LANE_CHANGE_HANDOFF_MPS * update_dt
-    self.lane_change_handoff_output += max(-max_step, min(max_step, -self.lane_change_handoff_output))
-    if abs(self.lane_change_handoff_output) < 1e-6:
-      self.lane_change_handoff_output = 0.0
-    self._publish(self.lane_change_handoff_output)
+  def _independent_clearance(self, model, direction: int, horizon: float, *, edges_only: bool = False):
+    """Current requested-side evidence, independent of the full lane corridor.
+
+    During a native crossing paint is intentionally crossed, so only physical
+    road edges can bound this check. Missing evidence is not clearance approval.
+    """
+    side = 0 if direction > 0 else 1
+    candidates = []
+    try:
+      if not edges_only and model.laneLineProbs[side + 1] >= MIN_LANE_PROBABILITY:
+        candidates.append((model.laneLines[side + 1], self.vehicle_width_inches, 0.0))
+      edges, stds = list(getattr(model, "roadEdges", [])), list(getattr(model, "roadEdgeStds", []))
+      if len(edges) == 2 and len(stds) == 2 and 0 <= self._finite(stds[side]) <= MAX_ROAD_EDGE_STD:
+        candidates.append((edges[side], max(self.vehicle_width_inches, R1T_MIRRORS_OPEN_WIDTH_INCHES), ROAD_EDGE_EXTRA_BUFFER_M))
+      allowances = []
+      for boundary, width, extra in candidates:
+        margin = (width / 2 + self.boundary_buffer_inches) * INCH_TO_M + extra
+        clearances = []
+        for distance in (0.0, MIN_CORRIDOR_SAMPLE_M, SAMPLE_DISTANCE_M, horizon):
+          edge = self._interpolate_boundary(boundary, distance)
+          path = 0.0 if distance == 0 else self._interpolate_boundary(model.position, distance)
+          clearances.append(direction * (path - edge) - margin)
+        allowances.append(max(0.0, min(clearances) + direction * (self.last_output or 0.0)))
+      return min(allowances) if allowances else None
+    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+      return None
+
+  def _held_target(self, requested: float, now: float, independent_clearance=None) -> float:
+    output = self.automatic_output
+    if (self.last_trusted_geometry_at is None or now - self.last_trusted_geometry_at > GEOMETRY_HOLD_SECONDS or
+        requested * output <= 0 or requested * self.last_trusted_target <= 0):
+      return 0.0
+    limit = min(abs(output), abs(requested), abs(self.last_trusted_target))
+    if independent_clearance is not None:
+      limit = min(limit, independent_clearance)
+    return math.copysign(limit, requested)
+
+  def _update_lane_change(self, CS, model, horizon: float, fresh_model: bool, dt: float, now: float) -> None:
+    requested = {2: 1, 3: -1}.get(self.lane_position_preference, 0) * self.lane_position_bias_inches * INCH_TO_M
+    direction = 1 if requested > 0 else -1 if requested < 0 else 0
+    target, reason = 0.0, "approved"
+    try:
+      for distance in (0.0, SAMPLE_DISTANCE_M, horizon):
+        self._interpolate_boundary(model.position, distance)
+      valid_path = True
+    except (AttributeError, TypeError, ValueError, OverflowError):
+      valid_path = False
+    if CS.steeringPressed or not fresh_model or not valid_path:
+      self.automatic_output = 0.0
+      self.last_trusted_geometry_at = None
+      self.lane_change_carry_limit = 0.0
+      reason = "driver_steering" if CS.steeringPressed else "model stale or invalid"
+    elif direction:
+      geometry, reason = self._confirmed_geometry(model, horizon, now, fresh_model)
+      edge_clearance = self._independent_clearance(model, direction, horizon, edges_only=True)
+      if edge_clearance is not None:
+        self.lane_change_carry_limit = min(self.lane_change_carry_limit, edge_clearance)
+      # In finishing the model has selected the destination lane. Its fresh
+      # corridor can authorize the destination preference before native off.
+      if self.lane_change_state == 3 and geometry is not None:
+        clearance = min(geometry[5], geometry[3]) if direction > 0 else min(geometry[6], geometry[4])
+        allowance = max(0.0, clearance + direction * (self.last_output or 0.0))
+        if edge_clearance is not None:
+          allowance = min(allowance, edge_clearance)
+        target = math.copysign(min(abs(requested), allowance), requested)
+        self.last_trusted_geometry_at, self.last_trusted_target = now, target
+        reason = "destination_geometry"
+      elif requested * self.automatic_output > 0 and now - self.lane_change_started_at <= LANE_CHANGE_CARRY_MAX_SECONDS:
+        target = math.copysign(min(abs(requested), abs(self.automatic_output), self.lane_change_carry_limit), requested)
+        reason = "native_crossing_carry" if target else "geometry_wait"
+      else:
+        reason = "geometry_wait"
+    step = LANE_CHANGE_HANDOFF_MPS * dt
+    self.automatic_output += max(-step, min(step, target - self.automatic_output))
+    self.offset_smoother.reset(self.automatic_output)
+    self._publish(self.automatic_output)
+    status = "ramp_in" if abs(target - self.automatic_output) > 1e-6 else "approved"
+    if reason in ("geometry_hold", "geometry_wait"):
+      status = reason
+    elif abs(target) < abs(requested) and reason in ("destination_geometry", "native_crossing_carry"):
+      status = "boundary_clearance"
+    self._publish_active_offset_status(requested, self.last_output or 0.0, "lane_position_referenced", status, now)
     if now - self.last_lane_change_log >= SAMPLE_LOG_PERIOD_SECONDS:
-      self._log("lane_change_suppressed" if self.lane_change_suppressed else "offset_recovery_wait",
-                published_offset_m=round(self.lane_change_handoff_output, 4))
+      self._log("lane_change_offset", native_state=self.lane_change_state, geometry_status=reason,
+                requested_offset_m=round(requested, 4), approved_target_offset_m=round(target, 4),
+                published_offset_m=round(self.last_output or 0.0, 4))
       self.last_lane_change_log = now
 
   def _clear_nudge_timer(self) -> None:
@@ -292,22 +379,23 @@ class LanePositionController:
   @staticmethod
   def _offset_source_label(source: str) -> str:
     if source == "manual_nudge":
-      return "Manual Nudge"
+      return "Manual"
     if source.startswith("automatic_curve"):
-      return "Curve Offset"
+      return "Curve"
     if source.startswith("lane_position"):
-      return "Lane Position"
-    return "Lane Offset"
+      return "Auto"
+    return "Offset"
 
   @staticmethod
   def _limiter_label(reason: str) -> str:
     return {
-      "boundary_clearance": "Boundary limited",
-      "poor_road_cap": "Poor-road limit",
-      "fork_hold": "Fork detected",
-      "geometry_wait": "Lane confidence low",
-      "ramp_in": "Ramping smoothly",
-      "curve_transition": "Changing curve direction",
+      "boundary_clearance": "Boundary limit",
+      "poor_road_cap": "Road limit",
+      "fork_hold": "Fork",
+      "geometry_wait": "Low confidence",
+      "geometry_hold": "Holding briefly",
+      "ramp_in": "Adjusting",
+      "curve_transition": "Curve transition",
     }.get(reason, "")
 
   def _publish_active_offset_status(self, requested_m: float, applied_m: float, source: str,
@@ -319,37 +407,28 @@ class LanePositionController:
                    (self.offset_display_mode == OffsetDisplayMode.manual_and_curves and source.startswith("automatic_curve")))
     if not show_source:
       if self.nudge_direction and self.nudge_magnitude_inches:
-        direction = "Left" if self.nudge_direction > 0 else "Right"
-        # The manual request is held, not currently applied by the curve mode.
-        self._write_active_offset_status(f"Manual Nudge • {direction} {self.nudge_magnitude_inches} in held",
-                                         "Suspended during curve", now)
+        direction = "L" if self.nudge_direction > 0 else "R"
+        # Show the saved request explicitly as held, never as applied movement.
+        self._write_active_offset_status(f"Manual {direction} held",
+                                         f'Saved {self.nudge_magnitude_inches}" during curve', now)
       else:
         self._clear_active_offset_status()
       return
     requested_inches = abs(requested_m) / INCH_TO_M
     applied_inches = abs(applied_m) / INCH_TO_M
-    # Ignore sub-quarter-inch noise. A meaningful blocked request remains
-    # visible even when the approved output is zero.
+    # Ignore sub-quarter-inch noise, but keep a blocked request visible.
     if requested_inches < 0.25 and applied_inches < 0.25:
       self._clear_active_offset_status()
       return
     direction_value = applied_m if applied_inches >= 0.25 else requested_m
-    direction = "Left" if direction_value > 0.0 else "Right"
+    direction = "L" if direction_value > 0.0 else "R"
     source_label = self._offset_source_label(source)
-    if source.startswith("automatic_curve") or (source != "manual_nudge" and limiter_reason == "ramp_in"):
-      source_label = f"Auto {source_label}"
-    if applied_inches >= 0.25:
-      title = f"{source_label} • {direction} {applied_inches:.1f} in"
-    else:
-      title = f"{source_label} • {direction} blocked"
-    limiter = self._limiter_label(limiter_reason)
-    detail = limiter
-    if self.nudge_direction:
-      direction = "Left" if self.nudge_direction > 0 else "Right"
-      detail = ("Held until canceled" if source == "manual_nudge" else
-                f"Nudge saved: {direction} {self.nudge_magnitude_inches} in")
-    if limiter and requested_inches >= applied_inches + 0.25:
-      detail = f"{limiter} • requested {requested_inches:.1f} in"
+    distance = f"{applied_inches:.1f}".removesuffix(".0")
+    title = f'{source_label} {direction} {distance}"' if applied_inches >= 0.25 else f"{source_label} {direction} blocked"
+    detail = self._limiter_label(limiter_reason)
+    if not detail and self.nudge_direction and source != "manual_nudge":
+      saved_direction = "L" if self.nudge_direction > 0 else "R"
+      detail = f'Saved {saved_direction} {self.nudge_magnitude_inches}"'
     self._write_active_offset_status(title, detail, now)
 
   def _write_active_offset_status(self, title: str, detail: str, now: float) -> None:
@@ -440,7 +519,7 @@ class LanePositionController:
     path_y = list(model.position.y)
     if (len(probs) < 3 or len(lines) < 3 or
         any(not math.isfinite(p) or not 0.0 <= p <= 1.0 for p in probs[1:3])):
-      raise ValueError("lane confidence")
+      raise ValueError("invalid lane confidence")
     confident = [p >= MIN_LANE_PROBABILITY for p in probs[1:3]]
     edge_side = None
     if not all(confident):
@@ -697,9 +776,11 @@ class LanePositionController:
     self.edge_geometry_reference = None
     self.last_model_frame = None
     self.offset_smoother.reset(0.0)
-    self.lane_change_blinker_until = 0.0
-    self.lane_change_recovery_since = 0.0
-    self.lane_change_handoff_output = 0.0
+    self.lane_change_state = 0
+    self.lane_change_started_at = 0.0
+    self.lane_change_carry_limit = 0.0
+    self.last_trusted_geometry_at = None
+    self.last_trusted_target = 0.0
     self.last_lane_change_log = 0.0
     self._publish(0.0)
     if had_offset:
@@ -739,49 +820,35 @@ class LanePositionController:
     self.last_model_frame = model_frame
     horizon = max(SAMPLE_DISTANCE_M, min(MAX_CORRIDOR_HORIZON_M,
                   max(self._finite(CS.vEgo), 0.0) * PREDICTIVE_LOOKAHEAD_END_S))
-    native_lane_change = self._native_lane_change_active(model)
-    if CS.leftBlinker or CS.rightBlinker:
-      self.lane_change_blinker_until = now + LANE_CHANGE_BLINKER_LATCH_SECONDS
-    lane_change_signal = native_lane_change or now < self.lane_change_blinker_until
-    if lane_change_signal:
-      self.lane_change_recovery_since = 0.0
-      self._begin_lane_change_handoff("native_lane_change" if native_lane_change else "blinker", now)
-      self._update_lane_change_handoff(update_dt, now)
-      self._publish_recovery_status("Lane change", now)
+    previous_lane_change_state = self.lane_change_state
+    self.lane_change_state = self._native_lane_change_state(model)
+    if self.lane_change_state < 0:
+      self._reset("invalid_lane_change_state")
+      return
+    if self.lane_change_state in (2, 3):
+      if not self.lane_change_suppressed:
+        self._begin_lane_change(now)
+      self._update_lane_change(CS, model, horizon, fresh_model, update_dt, now)
       return
     if self.lane_change_suppressed:
-      # Native maneuver completion and permission to restore an offset are
-      # separate states. Missing paint must not masquerade as an ongoing change.
       self.lane_change_suppressed = False
-      self._log("lane_change_complete", published_offset_m=round(self.lane_change_handoff_output, 4))
-    if self.offset_recovery_pending:
-      if update_dt > 0.25:
-        self.lane_change_recovery_since = 0.0
-      geometry, reason = self._confirmed_geometry(model, horizon, now, fresh_model)
-      if geometry is None or CS.steeringPressed:
-        self.lane_change_recovery_since = 0.0
-        self._update_lane_change_handoff(update_dt, now)
-        self._publish_recovery_status("Driver steering" if CS.steeringPressed else "Boundary uncertain", now)
-        return
-      if self.lane_change_recovery_since == 0.0:
-        self.lane_change_recovery_since = now
-      if now - self.lane_change_recovery_since < LANE_CHANGE_RECOVERY_SECONDS:
-        self._update_lane_change_handoff(update_dt, now)
-        self._publish_recovery_status("Confirming boundary", now)
-        return
-      self.offset_recovery_pending = False
-      self.lane_change_recovery_since = 0.0
-      self._log("offset_recovered", geometry_status=reason)
-      self.lane_change_handoff_output = 0.0
-      return
+      self._log("lane_change_complete", native_state=self.lane_change_state,
+                published_offset_m=round(self.last_output or 0.0, 4))
+      self.curve_reference_samples = []
+      self.curve_reference_clearance = None
+      self.curve_geometry_misses = 0
+      self.automatic_request_direction = 0
+    lane_change_reentry = previous_lane_change_state in (2, 3)
 
     torque = self._finite(CS.steeringTorque)
     if CS.steeringPressed:
+      self.offset_recovery_pending = False
+      self.last_trusted_geometry_at = None
       # Steering always overrides the offset. Only a completed gesture changes
       # the stored request; sustained pressure cannot produce repeated increments.
       if self.nudge_gesture_origin is None:
         self.nudge_gesture_origin = self.nudge_direction
-      if self.nudge_enabled and abs(torque) >= self.nudge_torque_threshold:
+      if self.nudge_enabled and self.lane_change_state == 0 and not (CS.leftBlinker or CS.rightBlinker) and abs(torque) >= self.nudge_torque_threshold:
         candidate_direction = 1 if torque > 0.0 else -1
         if self.pending_nudge_direction != candidate_direction:
           self.pending_nudge_peak_torque = torque
@@ -921,6 +988,7 @@ class LanePositionController:
       self.curve_reference_clearance = None
       self.curve_geometry_misses = 0
       self.automatic_request_direction = request_direction
+      self.last_trusted_geometry_at = None
 
     geometry = None
     geometry_status = "not_needed"
@@ -957,29 +1025,31 @@ class LanePositionController:
       else:
         self.curve_geometry_misses += 1
         reference_state = "missing"
-        # A rejected edge or stale frame cannot reuse an older painted-lane
-        # allowance, nor enter the legacy relaxed-road fallback.
-        if not fresh_model or geometry_status.startswith("road edge"):
+        soft_hold = (fresh_model and geometry_status in SOFT_GEOMETRY_FAILURES and
+                     self.last_trusted_geometry_at is not None and now - self.last_trusted_geometry_at <= GEOMETRY_HOLD_SECONDS)
+        if not soft_hold:
           self.curve_reference_samples = []
           self.curve_reference_clearance = None
+          self.last_trusted_geometry_at = None
         if geometry_status == "fork or merge":
           self.fork_hold = True
           self.fork_recovery_frames = 0
-          self.curve_reference_samples = []
-          self.curve_reference_clearance = None
           source = "automatic_curve_fork_hold" if self.curve_active else source
-        if self.curve_geometry_misses >= CURVE_GEOMETRY_MISS_LIMIT:
-          self.curve_reference_samples = []
-          self.curve_reference_clearance = None
-      if not self.fork_hold and self.curve_reference_clearance is not None and self.curve_geometry_misses < CURVE_GEOMETRY_MISS_LIMIT:
+      if geometry is not None and not self.fork_hold and self.curve_reference_clearance is not None:
         clearance = self.curve_reference_clearance
         if geometry is not None:
           clearance = min(clearance, compensated_clearance)
         target = math.copysign(min(abs(requested), clearance), requested)
         safety_capped = abs(target) + 1e-6 < abs(requested)
         limiter_reason = "boundary_clearance" if safety_capped else "approved"
+        self.last_trusted_geometry_at, self.last_trusted_target = now, target
+      elif not self.fork_hold and fresh_model and geometry_status in SOFT_GEOMETRY_FAILURES and self.last_trusted_geometry_at is not None:
+        independent = self._independent_clearance(model, request_direction, horizon)
+        target = self._held_target(requested, now, independent)
+        safety_capped = abs(target) + 1e-6 < abs(requested)
+        limiter_reason = "geometry_hold" if target and abs(target) >= abs(self.automatic_output) - 1e-6 else "geometry_wait"
       elif (self.curve_active and not self.fork_hold and self.relaxed_geometry and
-            fresh_model and not geometry_status.startswith("road edge") and
+            fresh_model and geometry_status == "lane confidence" and
             self.curve_geometry_misses >= CURVE_GEOMETRY_MISS_LIMIT):
         target = math.copysign(min(abs(requested), min(self.poor_road_offset_inches, 3) * INCH_TO_M), requested)
         safety_capped = abs(target) + 1e-6 < abs(requested)
@@ -987,6 +1057,15 @@ class LanePositionController:
       else:
         safety_capped = True
         limiter_reason = "fork_hold" if self.fork_hold else "geometry_wait"
+
+    if lane_change_reentry and geometry is not None and not self.fork_hold and reference_state == "collecting":
+      target = math.copysign(min(abs(requested), max(0.0, compensated_clearance)), requested) if requested else 0.0
+      # Seed from the confirmed destination on native completion, without a new
+      # zero/rebuild cycle. Subsequent frames use normal filtered clearance.
+      self.curve_reference_samples = [compensated_clearance] * CURVE_REFERENCE_SAMPLES
+      self.curve_reference_clearance = compensated_clearance
+      self.last_trusted_geometry_at, self.last_trusted_target = now, target
+      limiter_reason = "approved" if abs(target) >= abs(requested) else "boundary_clearance"
 
     if reversing or (self.curve_active and requested * self.automatic_output < 0.0):
       # Finish removing the previous side before building the new side. This
@@ -1000,11 +1079,17 @@ class LanePositionController:
     rate = self._position_ramp_mps(max(self._finite(CS.vEgo), 0.0))
     if self.curve_active:
       rate = SHARP_CURVE_RAMP_IN_MPS if curve_strength >= 75 else STRONG_CURVE_RAMP_IN_MPS if curve_strength >= 55 else CURVE_RAMP_IN_MPS
+      if use_prediction and predicted_curve_time > 0:
+        # Reach toward the upcoming bend within the existing 5 in/s ceiling.
+        # Never accelerate a geometry-limited or reversed-side request.
+        rate = max(rate, min(SHARP_CURVE_RAMP_IN_MPS, abs(target - self.automatic_output) / max(0.5, predicted_curve_time)))
+    if self.offset_recovery_pending and not self.curve_active:
+      rate = LANE_CHANGE_HANDOFF_MPS
     if limiter_reason in ("boundary_clearance", "geometry_wait", "fork_hold", "curve_transition"):
       rate = CURVE_RAMP_OUT_MPS
     max_step = rate * update_dt
-    smooth_position = self.speed_based_offset and not self.curve_active and limiter_reason not in (
-      "boundary_clearance", "geometry_wait", "fork_hold", "curve_transition")
+    smooth_position = self.speed_based_offset and not self.curve_active and not self.offset_recovery_pending and limiter_reason not in (
+      "boundary_clearance", "geometry_wait", "geometry_hold", "fork_hold", "curve_transition")
     if smooth_position:
       rate = self._configured_position_rate(max(self._finite(CS.vEgo), 0.0))
       self.automatic_output = self.offset_smoother.update(target, update_dt, rate, self.offset_ramp_time)
@@ -1015,6 +1100,8 @@ class LanePositionController:
       self.automatic_output = 0.0
     if abs(self.automatic_output - target) > 1e-6 and limiter_reason == "approved":
       limiter_reason = "ramp_in"
+    if self.offset_recovery_pending and (self.curve_active or (geometry is not None and abs(self.automatic_output - requested) < 0.001)):
+      self.offset_recovery_pending = False
     applied = self.automatic_output
 
     self._publish(applied)
@@ -1039,6 +1126,8 @@ class LanePositionController:
                 nudge_direction=self.nudge_direction, nudge_magnitude_inches=self.nudge_magnitude_inches,
                 nudge_held=bool(self.nudge_direction), nudge_suspended=bool(self.nudge_direction and self.curve_active),
                 limiter_reason=limiter_reason, geometry_status=geometry_status, reference_state=reference_state,
+                native_lane_change_state=self.lane_change_state,
+                geometry_age_s=round(now - self.last_trusted_geometry_at, 3) if self.last_trusted_geometry_at is not None else None,
                 movement_clearance_m=movement_clearance, fork_hold=self.fork_hold,
                 ramp_in_inches_per_second=round(rate / INCH_TO_M, 1), go_live=self.go_live, observe=self.observe,
                 speed_based_offset=self.speed_based_offset,

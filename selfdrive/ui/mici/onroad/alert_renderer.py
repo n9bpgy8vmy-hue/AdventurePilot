@@ -310,8 +310,13 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     # TODO: hack
     alert_text1 = alert.text1.lower().replace('calibrating: ', 'calibrating:\n')
     can_draw_second_line = False
-    # TODO: there should be a common way to determine font size based on text length to maximize rect
-    if len(alert_text1) <= 12:
+    # Offset status is compact telemetry, not a large driving warning. Keep it
+    # on one line at a stable size; other alerts retain their existing layout.
+    offset_status = alert.alert_type.split("/")[0] == "rivianPilotActiveOffset"
+    if offset_status:
+      can_draw_second_line = True
+      font_size = 36
+    elif len(alert_text1) <= 12:
       can_draw_second_line = True
       font_size = 92 - 10
     elif len(alert_text1) <= 16:
@@ -350,7 +355,9 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     if can_draw_second_line and alert_text2:
       last_line_h = self._alert_text1_label.rect.y + self._alert_text1_label.get_content_height(int(alert_layout.text_rect.width))
       last_line_h -= 4
-      if len(alert_text2) > 18:
+      if offset_status:
+        small_font_size = 22
+      elif len(alert_text2) > 18:
         small_font_size = 36
       elif len(alert_text2) > 24:
         small_font_size = 32

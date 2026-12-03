@@ -33,3 +33,26 @@ def test_display_modes_filter_messages_only(mocker, mode, source, minimum):
   titles = [c.args[1] for c in memory.put.call_args_list if c.args[0] == "RivianPilotActiveOffsetTitle"]
   assert any(titles) == (mode >= minimum)
   assert feature.last_output == 0.05
+
+
+@pytest.mark.parametrize("source,label", [("manual_nudge", "Manual"), ("automatic_curve_referenced", "Curve"),
+                                         ("lane_position_referenced", "Auto")])
+@pytest.mark.parametrize("direction,letter", [(1, "L"), (-1, "R")])
+@pytest.mark.parametrize("distance", [0, 0.5, 7, 15])
+@pytest.mark.parametrize("reason", ["approved", "ramp_in", "geometry_wait", "boundary_clearance", "curve_transition"])
+def test_compact_status_reports_applied_distance_and_short_reason(source, label, direction, letter, distance, reason):
+  feature = LanePositionController(params())
+  feature._publish_active_offset_status(direction * 15 * 0.0254, direction * distance * 0.0254, source, reason, 3.0)
+  title, detail = feature.last_active_offset_status
+  expected = f'{label} {letter} {distance:g}"' if distance else f"{label} {letter} blocked"
+  assert title == expected
+  assert len(title) <= 16 and len(detail) <= 22
+  assert "\n" not in title + detail
+  assert detail if reason != "approved" else detail == ""
+
+
+def test_manual_only_display_identifies_saved_nudge_during_curve():
+  feature = LanePositionController(params({"RivianPilotOffsetDisplayMode": 1}))
+  feature.nudge_direction, feature.nudge_magnitude_inches = 1, 5
+  feature._publish_active_offset_status(-7 * 0.0254, -7 * 0.0254, "automatic_curve_referenced", "approved", 3.0)
+  assert feature.last_active_offset_status == ("Manual L held", 'Saved 5" during curve')

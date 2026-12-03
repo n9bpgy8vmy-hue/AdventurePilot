@@ -119,7 +119,6 @@ class SelfdriveD(CruiseHelper):
     self.lane_correction_alert_enabled = self.params.get_bool("RivianPilotLaneCorrectionAlert")
     self.nudge_timer_display_enabled = self.params.get_bool("RivianPilotNudgeTimerDisplay")
     self.active_offset_display_enabled = offset_display_mode(self.params) != OffsetDisplayMode.off
-    self.rivianpilot_bsm_ready_alert_shown = False
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -157,10 +156,7 @@ class SelfdriveD(CruiseHelper):
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
-    # Optional observers must never turn their own failure into a vehicle-wide
-    # processNotRunning event. Vision BSM publishes no control messages and is
-    # deliberately fail-silent; manager still reports its state for diagnostics.
-    self.ignored_processes = {'mapd', 'rivian_vision_bsmd', }
+    self.ignored_processes = {'mapd'}
 
     # Determine startup event
     is_remote = build_metadata.openpilot.comma_remote or build_metadata.openpilot.sunnypilot_remote
@@ -390,17 +386,6 @@ class SelfdriveD(CruiseHelper):
         offset_heartbeat = float(self.params_memory.get("RivianPilotActiveOffsetHeartbeat") or 0.0)
         if 0.0 <= time.monotonic() - offset_heartbeat <= 1.0:
           self.events_sp.add(EventNameSP.rivianPilotActiveOffset)
-      except (TypeError, ValueError):
-        pass
-
-    if self.CP.brand == "rivian" and not self.rivianpilot_bsm_ready_alert_shown:
-      try:
-        ready_heartbeat = float(self.params_memory.get("RivianPilotVisionBSMReadyHeartbeat") or 0.0)
-        ready_alive = 0.0 <= time.monotonic() - ready_heartbeat <= 2.0
-        if (self.params.get_bool("RivianPilotVisionBSMEnabled") and ready_alive and
-            self.params_memory.get_bool("RivianPilotVisionBSMReady")):
-          self.events_sp.add(EventNameSP.rivianPilotVisionBSMReady)
-          self.rivianpilot_bsm_ready_alert_shown = True
       except (TypeError, ValueError):
         pass
 

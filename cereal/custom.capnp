@@ -373,7 +373,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     rivianPilotLaneCorrectionAheadLeft @29;
     rivianPilotLaneCorrectionAheadRight @30;
     rivianMadsLowSpeedBlinkerPause @31;
-    # Retired Vision-BSM event ordinals. Keep 32-37 for wire compatibility;
+    # Retired Vision-BSM event ordinals. Keep 32-38 for wire compatibility;
     # no runtime code emits or renders them.
     rivianPilotVisionBSMBlocked @32;
     rivianPilotVisionBSMBlockedLoud @33;

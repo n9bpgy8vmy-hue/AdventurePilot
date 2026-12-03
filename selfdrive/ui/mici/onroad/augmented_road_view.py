@@ -244,7 +244,7 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.render(self._content_rect)
 
     if self._lane_selector:
-      # Ordinary offset/timer notifications can coexist with the top picker;
+      # Ordinary offset/timer notifications can coexist with the bottom-right picker;
       # every other alert and turn signal hides it and cancels pending selection.
       self._lane_selector.set_available(self._lane_selector.should_show(
         ui_state.CP.brand, self._lane_selector.go_live, alert_to_render,

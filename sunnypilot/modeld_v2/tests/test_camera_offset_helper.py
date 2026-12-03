@@ -140,7 +140,10 @@ def test_controller_handoff_is_consumed_without_zero_jump():
   helper.set_offset(base + feature.last_output, immediate=True)
   before = helper.actual_camera_offset
   cs.leftBlinker = True
-  feature.update(cs, True, model(), SimpleNamespace(desiredCurvature=0.002), now=2.6)
+  road = model()
+  road.position.x[-1] = 80.0  # cover the speed-dependent lookahead
+  road.meta = SimpleNamespace(laneChangeState=2)
+  feature.update(cs, True, road, SimpleNamespace(desiredCurvature=0.002), now=2.6)
   helper.set_rivianpilot_offset(base, feature.last_output, 2.6, 2.6, steering_pressed=False, in_drive=True, lat_active=True)
   assert base < helper.camera_offset < before
   assert helper.actual_camera_offset == before  # next model update applies smoothing
