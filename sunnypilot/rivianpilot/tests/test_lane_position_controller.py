@@ -528,18 +528,30 @@ def test_unstable_predicted_direction_never_activates():
   assert feature.last_output == 0.0
 
 
-def test_established_curve_direction_cannot_reverse_mid_episode():
+def test_established_curve_reverses_after_confirmed_opposite_current_bend():
   feature = LanePositionController(params())
   cs = car_state()
   establish_curve(feature, cs, curvature=0.002)
   episode = feature.curve_episode_id
-  assert feature.last_output > 0.0
-  right_controls = SimpleNamespace(desiredCurvature=-0.002)
+  previous = feature.last_output
   for now in (2.6, 2.8, 3.0):
-    feature.update(cs, True, model(predicted_lat_accel=-2.0), right_controls, now=now)
+    feature.update(cs, True, model(predicted_lat_accel=-2.0), SimpleNamespace(desiredCurvature=-0.002), now=now)
+    assert feature.last_output <= previous
+    previous = feature.last_output
+  assert feature.curve_episode_id == episode + 1
+  assert feature.curve_direction == -1
+  settle(feature, cs, curvature=-0.002)
+  assert feature.last_output == pytest.approx(-3 * 0.0254)
+
+
+def test_future_opposite_prediction_does_not_reverse_current_established_bend():
+  feature = LanePositionController(params())
+  establish_curve(feature, curvature=0.002)
+  episode = feature.curve_episode_id
+  settle(feature, curvature=0.002, road=model(predicted_lat_accel=-2.5))
   assert feature.curve_episode_id == episode
   assert feature.curve_direction == 1
-  assert feature.last_output > 0.0
+  assert feature.last_output == pytest.approx(3 * 0.0254)
 
 
 def test_fork_holds_custom_offset_then_recovers_on_stable_branch():

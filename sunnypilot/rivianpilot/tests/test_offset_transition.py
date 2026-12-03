@@ -135,7 +135,8 @@ def test_recovery_requires_fresh_geometry_and_never_restores_nudge(smooth):
   for i in range(70):
     feature.update(cs, True, model(), controls, now=12.3 + i * 0.11, model_frame=5)
   assert feature.last_output == 0
-  assert feature.lane_change_suppressed
+  assert not feature.lane_change_suppressed
+  assert feature.offset_recovery_pending
   for i in range(9):
     feature.update(cs, True, model(), controls, now=20.1 + i * 0.11, model_frame=10+i)
     assert feature.last_output == 0

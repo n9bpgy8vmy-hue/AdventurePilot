@@ -68,11 +68,19 @@ sections:
         type: param
         key: RivianPilotLanePositionPreference
         equals: 0
-  - key: RivianPilotActiveOffsetDisplay
-    widget: toggle
-    title: Show Position Status
-    description: Silently show the active source, direction, applied distance, and any boundary, fork, confidence, or smoothing limit.
-      Safety alerts always take priority.
+  - key: RivianPilotOffsetDisplayMode
+    widget: multiple_button
+    title: Offset Messages
+    description: Choose which position messages appear on the driving screen. Manual + curves shows manual nudges and curve adjustments while hiding routine Left/Right positioning. This changes messages only; offsets and safety warnings are unaffected.
+    options:
+    - value: 0
+      label: Off
+    - value: 1
+      label: Manual only
+    - value: 2
+      label: Manual + curves
+    - value: 3
+      label: All offsets
     visibility:
     - type: capability
       field: brand
@@ -80,18 +88,6 @@ sections:
     enablement:
     - type: param
       key: RivianPilotLanePositionGoLive
-      equals: true
-  - key: RivianPilotAutoOffsetDisplay
-    widget: toggle
-    title: Show Automatic Offset Status
-    description: Show automatic position and curve status. Turning this off hides those labels without disabling adjustments. Manual nudge status remains visible when Show Position Status is on. Safety warnings are unaffected.
-    visibility:
-    - type: capability
-      field: brand
-      equals: rivian
-    enablement:
-    - type: param
-      key: RivianPilotActiveOffsetDisplay
       equals: true
   - key: RivianPilotSpeedBasedOffset
     widget: toggle

@@ -53,8 +53,16 @@ def _migrate_rivian_lane_position(params):
     params.put("RivianPilotLanePositionPreference", 0, block=True)
 
 
+def _migrate_rivian_offset_display(params):
+  if params.get("RivianPilotOffsetDisplayMode") is not None:
+    return
+  from openpilot.sunnypilot.rivianpilot.offset_display import offset_display_mode
+  params.put("RivianPilotOffsetDisplayMode", int(offset_display_mode(params)), block=True)
+
+
 def run_migration(_params):
   _migrate_rivian_lane_position(_params)
+  _migrate_rivian_offset_display(_params)
   # migrate OnroadScreenOffBrightness
   if _params.get("OnroadScreenOffBrightnessMigrated") != ONROAD_BRIGHTNESS_MIGRATION_VERSION:
     try:
